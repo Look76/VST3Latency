@@ -2,6 +2,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <map>
 #include <vector>
 
@@ -86,6 +87,18 @@ public:
             header.addColumn(juce::String(rates[i] / 1000.0, 1).replaceCharacter('.', ',')
                                  + utf8(" кГц"), static_cast<int>(i) + 4, 126);
         header.setSortColumnId(1, true);
+        const std::array<juce::String, 3> filterLabels {
+            utf8("Плагин"), utf8("Производитель"), utf8("Категория")
+        };
+        for (size_t i = 0; i < filters.size(); ++i)
+        {
+            auto& field = filters[i];
+            field.setName(filterLabels[i]);
+            field.setTitle(filterLabels[i]);
+            field.setTextToShowWhenEmpty(filterLabels[i], juce::Colours::lightgrey);
+            field.onTextChange = [this] { updateVisibleRows(); };
+            addAndMakeVisible(field);
+        }
         addAndMakeVisible(table);
         status.setJustificationType(juce::Justification::centredLeft);
         details.setText(utf8("В ячейках указаны миллисекунды и сэмплы. «—» означает, что задержку получить не удалось."),
@@ -128,6 +141,10 @@ public:
         saveText.setBounds(toolbar.removeFromRight(108).reduced(3));
         status.setBounds(toolbar);
         details.setBounds(area.removeFromBottom(30));
+        auto filterBar = area.removeFromTop(34);
+        const auto fieldWidth = filterBar.getWidth() / static_cast<int>(filters.size());
+        for (auto& field : filters)
+            field.setBounds(filterBar.removeFromLeft(fieldWidth).reduced(3));
         table.setBounds(area);
     }
 
@@ -137,7 +154,7 @@ public:
     }
 
 private:
-    int getNumRows() override { return static_cast<int>(rows.size()); }
+    int getNumRows() override { return static_cast<int>(visibleRows.size()); }
 
     void paintRowBackground(juce::Graphics& graphics, int row, int, int, bool selected) override
     {
@@ -151,7 +168,7 @@ private:
         if (!juce::isPositiveAndBelow(row, getNumRows()))
             return;
 
-        const auto& item = rows[static_cast<size_t>(row)];
+        const auto& item = visibleRows[static_cast<size_t>(row)];
         juce::String value;
         if (column <= 3)
             value = column == 1 ? item.name : column == 2 ? item.vendor : item.category;
@@ -173,7 +190,7 @@ private:
     juce::String getCellTooltip(int row, int) override
     {
         return juce::isPositiveAndBelow(row, getNumRows())
-                   ? rows[static_cast<size_t>(row)].path : juce::String();
+                   ? visibleRows[static_cast<size_t>(row)].path : juce::String();
     }
 
     void sortOrderChanged(int column, bool ascending) override
@@ -199,7 +216,7 @@ private:
                              [this, excel](const juce::FileChooser& dialog)
         {
             const auto destination = dialog.getResult();
-            if (destination != juce::File() && !saveResults(destination, rows, excel))
+            if (destination != juce::File() && !saveResults(destination, visibleRows, excel))
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                     utf8("Ошибка экспорта"), utf8("Не удалось сохранить результаты."), {}, this);
             chooser.reset();
@@ -227,6 +244,26 @@ private:
             }
             return sortAscending ? order < 0 : order > 0;
         });
+        updateVisibleRows();
+    }
+
+    void updateVisibleRows()
+    {
+        const auto name = filters[0].getText().trim();
+        const auto vendor = filters[1].getText().trim();
+        const auto category = filters[2].getText().trim();
+        visibleRows.clear();
+        std::copy_if(rows.begin(), rows.end(), std::back_inserter(visibleRows), [&](const Row& row)
+        {
+            return (name.isEmpty() || row.name.containsIgnoreCase(name))
+                && (vendor.isEmpty() || row.vendor.containsIgnoreCase(vendor))
+                && (category.isEmpty() || row.category.containsIgnoreCase(category));
+        });
+        if (refreshButton.isEnabled())
+        {
+            saveText.setEnabled(!visibleRows.empty());
+            saveExcel.setEnabled(!visibleRows.empty());
+        }
         table.updateContent();
         table.repaint();
     }
@@ -361,11 +398,11 @@ private:
         {
             status.setText(signatures.empty() ? utf8("В стандартных папках VST3 плагины не найдены.")
                                           : utf8("Сканирование завершено · строк: ")
-                                                + juce::String(getNumRows())
+                                                + juce::String(static_cast<int>(rows.size()))
                                                 + (cacheWriteFailed ? utf8(" · кэш не сохранён") : juce::String()),
                            juce::dontSendNotification);
-            saveText.setEnabled(!rows.empty());
-            saveExcel.setEnabled(!rows.empty());
+            saveText.setEnabled(!visibleRows.empty());
+            saveExcel.setEnabled(!visibleRows.empty());
             stopTimer();
             refreshButton.setEnabled(true);
             return;
@@ -396,7 +433,8 @@ private:
     juce::TextButton refreshButton { utf8("Обновить") };
     juce::TextButton saveText { utf8("Сохранить TXT") };
     juce::TextButton saveExcel { utf8("Сохранить Excel") };
-    std::vector<Row> rows;
+    std::array<juce::TextEditor, 3> filters;
+    std::vector<Row> rows, visibleRows;
     juce::StringArray paths;
     std::map<juce::String, juce::String> signatures;
     juce::XmlElement cache { "vst3LatencyCache1" };
@@ -431,7 +469,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.0.5"; }
+    const juce::String getApplicationVersion() override { return "1.0.6"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
