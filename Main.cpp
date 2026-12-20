@@ -380,6 +380,30 @@ ScanPlan discoverPlugins(const ScanFolders& folders)
     return plan;
 }
 
+juce::String scanProgressDetail(const juce::XmlElement& checkpoint)
+{
+    const auto phase = checkpoint.getStringAttribute("phase");
+    if (phase == "enumerating")
+        return utf8("Чтение списка плагинов…");
+    if (phase == "done")
+        return utf8("Сохранение результатов…");
+    if (phase != "measuring")
+        return {};
+
+    const int task = checkpoint.getIntAttribute("next", -1);
+    const int ratesPerPlugin = static_cast<int>(rates.size());
+    if (task < 0)
+        return {};
+    if (task / ratesPerPlugin >= checkpoint.getNumChildElements())
+        return utf8("Сохранение результатов…");
+
+    const auto* plugin = checkpoint.getChildElement(task / ratesPerPlugin);
+    const auto name = plugin->getStringAttribute("name").trim();
+    if (name.isEmpty())
+        return utf8("Замер задержки…");
+    return utf8("Плагин: ") + name + utf8(" · ") + rateLabel(static_cast<size_t>(task % ratesPerPlugin));
+}
+
 class ScanProgressPanel final : public juce::Component
 {
 public:
@@ -388,11 +412,13 @@ public:
         title.setFont(juce::Font(juce::FontOptions().withHeight(17.0f).withStyle("Bold")));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
         file.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        detail.setColour(juce::Label::textColourId, juce::Colours::white);
         bar.setPercentageDisplay(true);
         bar.setColour(juce::ProgressBar::backgroundColourId, juce::Colour(0xff303949));
         bar.setColour(juce::ProgressBar::foregroundColourId, juce::Colour(0xff4c83bc));
         for (auto* component : { static_cast<juce::Component*>(&title),
                                  static_cast<juce::Component*>(&file),
+                                 static_cast<juce::Component*>(&detail),
                                  static_cast<juce::Component*>(&bar),
                                  static_cast<juce::Component*>(&hideButton) })
             addAndMakeVisible(component);
@@ -400,7 +426,8 @@ public:
         hideButton.onClick = std::move(hide);
     }
 
-    void update(bool discovering, int completed, int total, const juce::String& current)
+    void update(bool discovering, int completed, int total, const juce::String& current,
+                const juce::String& currentDetail)
     {
         fraction = discovering ? -1.0 : total > 0 ? juce::jlimit(0.0, 1.0, completed / static_cast<double>(total)) : 1.0;
         title.setText(discovering ? utf8("Поиск установленных VST3…")
@@ -408,6 +435,9 @@ public:
                                        + utf8(" из ") + juce::String(total),
                       juce::dontSendNotification);
         file.setText(current, juce::dontSendNotification);
+        file.setTooltip(current);
+        detail.setText(currentDetail, juce::dontSendNotification);
+        detail.setTooltip(currentDetail);
     }
 
     void resized() override
@@ -415,18 +445,20 @@ public:
         auto area = getLocalBounds().reduced(16);
         title.setBounds(area.removeFromTop(25));
         file.setBounds(area.removeFromTop(23));
+        detail.setBounds(area.removeFromTop(24));
         bar.setBounds(area.removeFromTop(23));
         area.removeFromTop(9);
         hideButton.setBounds(area.removeFromTop(28).removeFromRight(110));
     }
 
     double progress() const { return fraction; }
+    juce::String getDetailText() const { return detail.getText(); }
     void pressHideForTest() { hideButton.onClick(); }
 
     void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff171b22)); }
 
 private:
-    juce::Label title, file;
+    juce::Label title, file, detail;
     double fraction = -1.0;
     juce::ProgressBar bar { fraction };
     juce::TextButton hideButton { utf8("Скрыть") };
@@ -444,9 +476,9 @@ public:
         panel = new ScanProgressPanel([this] { closeButtonPressed(); });
         setContentOwned(panel, false);
         if (useDesktop)
-            centreWithSize(440, 176);
+            centreWithSize(500, 207);
         else
-            setSize(440, 176);
+            setSize(500, 207);
     }
 
     void closeButtonPressed() override { setVisible(false); }
@@ -1030,6 +1062,25 @@ public:
             return false;
 
         bool sawHalf = false;
+        juce::XmlElement shell("scan");
+        shell.setAttribute("phase", "enumerating");
+        if (scanProgressDetail(shell) != utf8("Чтение списка плагинов…"))
+            return false;
+        shell.setAttribute("phase", "measuring");
+        shell.createNewChildElement("plugin")->setAttribute("name", "Effect A");
+        shell.createNewChildElement("plugin")->setAttribute("name", "Effect B");
+        shell.setAttribute("next", 2);
+        if (scanProgressDetail(shell) != utf8("Плагин: Effect A · 88,2 кГц"))
+            return false;
+        shell.setAttribute("next", 5);
+        view.workerDetail = scanProgressDetail(shell);
+        view.refreshProgressWindow();
+        if (view.scanProgress->panel->getDetailText() != utf8("Плагин: Effect B · 48 кГц"))
+            return false;
+        shell.setAttribute("next", 8);
+        if (scanProgressDetail(shell) != utf8("Сохранение результатов…"))
+            return false;
+
         const auto limit = juce::Time::getMillisecondCounterHiRes() + 15000.0;
         while (view.isTimerRunning() && juce::Time::getMillisecondCounterHiRes() < limit)
         {
@@ -1424,6 +1475,7 @@ private:
             return false;
         }
         checkpointTime = result.getLastModificationTime();
+        workerDetail = utf8("Чтение списка плагинов…");
         deadline = juce::Time::getMillisecondCounterHiRes() + (isWaveShell() ? 180000.0 : 60000.0);
         return true;
     }
@@ -1437,6 +1489,15 @@ private:
         const auto xml = juce::parseXML(result);
         const bool enumerating = xml != nullptr && xml->getStringAttribute("phase") == "enumerating";
         deadline = juce::Time::getMillisecondCounterHiRes() + (enumerating && isWaveShell() ? 180000.0 : 60000.0);
+        if (xml != nullptr)
+        {
+            const auto nextDetail = scanProgressDetail(*xml);
+            if (workerDetail != nextDetail)
+            {
+                workerDetail = nextDetail;
+                refreshProgressWindow();
+            }
+        }
     }
 
     bool collectWorker(bool timedOut, bool exited)
@@ -1564,7 +1625,8 @@ private:
         const int completed = next - (worker != nullptr ? 1 : 0);
         const auto current = worker != nullptr && next > 0
             ? juce::File(paths[next - 1]).getFileName() : juce::String{};
-        scanProgress->panel->update(scanPending, completed, paths.size(), current);
+        scanProgress->panel->update(scanPending, completed, paths.size(), current,
+                                    worker != nullptr ? workerDetail : juce::String{});
     }
 
     void openScanProgress()
@@ -1707,6 +1769,7 @@ private:
     juce::File result;
     double deadline = 0;
     juce::Time checkpointTime;
+    juce::String workerDetail;
     int next = 0, sortColumn = 1, recoveryAttempts = 0;
     bool sortAscending = true, scanPending = false;
     const bool showProgressOnDesktop, enableScanLog;
@@ -1812,7 +1875,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.4.2"; }
+    const juce::String getApplicationVersion() override { return "1.4.3"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
