@@ -1,7 +1,7 @@
 name: Build macOS app
 on:
   push:
-    branches: [main, scan-progress-v1.3.0]
+    branches: [main, scan-folders-v1.4.0]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,6 +29,7 @@ jobs:
           "$exe" --check-filters
           "$exe" --check-filter-layout
           "$exe" --check-scan-progress
+          "$exe" --check-scan-folders
           "$exe" --check-export "$test_dir"
           python3 tests/check_excel.py "$test_dir/results.xlsx"
           ditto -c -k --keepParent "$app" VST3Latency-macOS.zip

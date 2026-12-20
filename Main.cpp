@@ -7,6 +7,7 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -139,17 +140,72 @@ juce::String bundleSignature(const juce::File& bundle)
     return juce::String::toHexString(metadata.joinIntoString("\n").hashCode64());
 }
 
+using ScanFolders = std::vector<juce::File>;
+constexpr auto foldersTag = "vst3LatencyScanFolders";
+
+ScanFolders defaultScanFolders()
+{
+    juce::VST3PluginFormat format;
+    const auto paths = format.getDefaultLocationsToSearch();
+    ScanFolders folders;
+    for (int i = 0; i < paths.getNumPaths(); ++i)
+        folders.push_back(paths[i]);
+    return folders;
+}
+
+bool addScanFolder(ScanFolders& folders, const juce::File& folder)
+{
+    if (folder == juce::File() || std::find(folders.begin(), folders.end(), folder) != folders.end())
+        return false;
+    folders.push_back(folder);
+    return true;
+}
+
+ScanFolders readScanFolders(const juce::File& settingsFile)
+{
+    auto xml = juce::parseXML(settingsFile);
+    if (xml == nullptr || !xml->hasTagName(foldersTag))
+        return defaultScanFolders();
+
+    ScanFolders folders;
+    for (auto* entry : xml->getChildIterator())
+    {
+        const auto path = entry->getStringAttribute("path");
+        if (entry->hasTagName("folder") && juce::File::isAbsolutePath(path))
+            addScanFolder(folders, juce::File(path));
+    }
+    return folders;
+}
+
+juce::Result writeScanFolders(const juce::File& settingsFile, const ScanFolders& folders)
+{
+    const auto directory = settingsFile.getParentDirectory().createDirectory();
+    if (directory.failed())
+        return directory;
+    juce::XmlElement xml(foldersTag);
+    for (const auto& folder : folders)
+        xml.createNewChildElement("folder")->setAttribute("path", folder.getFullPathName());
+
+    juce::TemporaryFile temporary(settingsFile);
+    if (!xml.writeTo(temporary.getFile()) || !temporary.overwriteTargetFileWithTemporary())
+        return juce::Result::fail(utf8("Не удалось записать список папок."));
+    return juce::Result::ok();
+}
+
 struct ScanPlan
 {
     juce::StringArray paths;
     std::map<juce::String, juce::String> signatures;
 };
 
-ScanPlan discoverPlugins()
+ScanPlan discoverPlugins(const ScanFolders& folders)
 {
     juce::VST3PluginFormat format;
+    juce::FileSearchPath searchPaths;
+    for (const auto& folder : folders)
+        searchPaths.add(folder);
     ScanPlan plan;
-    plan.paths = format.searchPathsForPlugins(format.getDefaultLocationsToSearch(), true, false);
+    plan.paths = format.searchPathsForPlugins(searchPaths, true, false);
     plan.paths.removeDuplicates(false);
     for (const auto& path : plan.paths)
         plan.signatures.emplace(path, bundleSignature(juce::File(path)));
@@ -227,6 +283,223 @@ public:
 
     void closeButtonPressed() override { setVisible(false); }
     ScanProgressPanel* panel = nullptr;
+};
+
+class ScanFoldersPanel final : public juce::Component, private juce::ListBoxModel
+{
+public:
+    using Apply = std::function<juce::Result(const ScanFolders&)>;
+
+    ScanFoldersPanel(Apply save, std::function<void()> dismiss)
+    {
+        list.setModel(this);
+        list.setRowHeight(29);
+        list.setColour(juce::ListBox::backgroundColourId, juce::Colour(0xff202733));
+        list.setTitle(utf8("Папки VST3"));
+        help.setText(utf8("Сканируются только папки из этого списка, включая вложенные папки."),
+                     juce::dontSendNotification);
+        help.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        message.setColour(juce::Label::textColourId, juce::Colour(0xffffb573));
+        for (auto* component : { static_cast<juce::Component*>(&list),
+                                 static_cast<juce::Component*>(&help),
+                                 static_cast<juce::Component*>(&message),
+                                 static_cast<juce::Component*>(&add),
+                                 static_cast<juce::Component*>(&remove),
+                                 static_cast<juce::Component*>(&restore),
+                                 static_cast<juce::Component*>(&apply),
+                                 static_cast<juce::Component*>(&cancel) })
+            addAndMakeVisible(component);
+        add.onClick = [this] { chooseFolder(); };
+        remove.onClick = [this] { removeSelected(); };
+        restore.onClick = [this] { setFolders(defaultScanFolders()); };
+        cancel.onClick = dismiss;
+        apply.onClick = [this, save = std::move(save), dismiss = std::move(dismiss)]
+        {
+            const auto outcome = save(folders);
+            if (outcome.failed())
+                message.setText(utf8("Не удалось сохранить папки: ") + outcome.getErrorMessage(),
+                                juce::dontSendNotification);
+            else
+                dismiss();
+        };
+    }
+
+    ~ScanFoldersPanel() override
+    {
+        stopChoosingFolder();
+        list.setModel(nullptr);
+    }
+
+    void setFolders(const ScanFolders& newFolders)
+    {
+        folders = newFolders;
+        reload();
+    }
+
+    void stopChoosingFolder() { chooser.reset(); }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(16);
+        help.setBounds(area.removeFromTop(34));
+        auto buttons = area.removeFromBottom(32);
+        apply.setBounds(buttons.removeFromRight(165).reduced(3));
+        cancel.setBounds(buttons.removeFromRight(88).reduced(3));
+        message.setBounds(area.removeFromBottom(27));
+        auto edit = area.removeFromBottom(32);
+        add.setBounds(edit.removeFromLeft(135).reduced(3));
+        remove.setBounds(edit.removeFromLeft(106).reduced(3));
+        restore.setBounds(edit.removeFromLeft(175).reduced(3));
+        list.setBounds(area);
+    }
+
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff171b22)); }
+
+    static bool checkEditing(const ScanFolders& original, const juce::File& extra)
+    {
+        ScanFolders applied;
+        bool dismissed = false;
+        ScanFoldersPanel view([&](const ScanFolders& listToSave)
+        {
+            applied = listToSave;
+            return juce::Result::ok();
+        }, [&] { dismissed = true; });
+        view.setSize(640, 360);
+        view.setFolders(original);
+        if (original.empty())
+            return false;
+        view.list.selectRow(0);
+        view.remove.onClick();
+        if (view.folders.size() + 1 != original.size()
+            || std::find(view.folders.begin(), view.folders.end(), original.front()) != view.folders.end())
+            return false;
+        view.acceptFolder(extra);
+        view.acceptFolder(extra);
+        if (view.folders.size() != original.size() || view.folders.back() != extra)
+            return false;
+        view.apply.onClick();
+        if (!dismissed || applied != view.folders)
+            return false;
+        view.restore.onClick();
+        return view.folders == defaultScanFolders();
+    }
+
+private:
+    int getNumRows() override { return static_cast<int>(folders.size()); }
+
+    void paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected) override
+    {
+        if (row < 0 || row >= getNumRows())
+            return;
+        if (selected)
+            g.fillAll(juce::Colour(0xff284664));
+        g.setColour(juce::Colours::white);
+        g.drawFittedText(folders[static_cast<size_t>(row)].getFullPathName(),
+                         8, 0, juce::jmax(1, width - 16), height, juce::Justification::centredLeft, 1);
+    }
+
+    juce::String getTooltipForRow(int row) override
+    {
+        return row >= 0 && row < getNumRows() ? folders[static_cast<size_t>(row)].getFullPathName() : juce::String{};
+    }
+
+    void selectedRowsChanged(int row) override { remove.setEnabled(row >= 0 && row < getNumRows()); }
+
+    void reload(int row = -1)
+    {
+        list.deselectAllRows();
+        list.updateContent();
+        if (row >= 0 && row < getNumRows())
+            list.selectRow(row);
+        remove.setEnabled(list.getSelectedRow() >= 0);
+        message.setText(folders.empty() ? utf8("Список пуст: плагины сканироваться не будут.") : juce::String{},
+                        juce::dontSendNotification);
+        list.repaint();
+    }
+
+    void removeSelected()
+    {
+        const int row = list.getSelectedRow();
+        if (row < 0 || row >= getNumRows())
+            return;
+        folders.erase(folders.begin() + row);
+        reload(juce::jmin(row, getNumRows() - 1));
+    }
+
+    void acceptFolder(const juce::File& folder)
+    {
+        if (!folder.isDirectory())
+            return;
+        if (addScanFolder(folders, folder))
+            reload(getNumRows() - 1);
+        else
+            message.setText(utf8("Эта папка уже есть в списке."), juce::dontSendNotification);
+    }
+
+    void chooseFolder()
+    {
+        if (chooser != nullptr)
+            return;
+        const int row = list.getSelectedRow();
+        const auto start = row >= 0 && row < getNumRows() && folders[static_cast<size_t>(row)].isDirectory()
+            ? folders[static_cast<size_t>(row)] : juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+        chooser = std::make_unique<juce::FileChooser>(utf8("Выберите папку с плагинами VST3"), start);
+        const juce::Component::SafePointer<ScanFoldersPanel> safe(this);
+        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                             [safe](const juce::FileChooser& dialog)
+        {
+            if (safe != nullptr)
+            {
+                const auto folder = dialog.getResult();
+                safe->chooser.reset();
+                safe->acceptFolder(folder);
+            }
+        });
+    }
+
+    ScanFolders folders;
+    juce::ListBox list;
+    juce::Label help, message;
+    juce::TextButton add { utf8("Добавить папку…") };
+    juce::TextButton remove { utf8("Удалить") };
+    juce::TextButton restore { utf8("Папки по умолчанию") };
+    juce::TextButton apply { utf8("Сохранить и обновить") };
+    juce::TextButton cancel { utf8("Отмена") };
+    std::unique_ptr<juce::FileChooser> chooser;
+};
+
+class ScanFoldersWindow final : public juce::DocumentWindow
+{
+public:
+    explicit ScanFoldersWindow(ScanFoldersPanel::Apply save)
+        : DocumentWindow(utf8("Папки VST3"), juce::Colour(0xff171b22), juce::DocumentWindow::closeButton)
+    {
+        setUsingNativeTitleBar(true);
+        setResizable(true, false);
+        setResizeLimits(530, 280, 1200, 850);
+        panel = new ScanFoldersPanel(std::move(save), [this] { closeButtonPressed(); });
+        setContentOwned(panel, false);
+        centreWithSize(690, 390);
+    }
+
+    void open(const ScanFolders& folders)
+    {
+        if (!isVisible())
+        {
+            panel->setFolders(folders);
+            setVisible(true);
+        }
+        toFront(true);
+    }
+
+    void closeButtonPressed() override
+    {
+        panel->stopChoosingFolder();
+        setVisible(false);
+    }
+
+private:
+    ScanFoldersPanel* panel = nullptr;
 };
 
 class FilterEditor final : public juce::TextEditor
@@ -406,6 +679,8 @@ public:
                         juce::dontSendNotification);
         status.setColour(juce::Label::textColourId, juce::Colours::white);
         details.setColour(juce::Label::textColourId, juce::Colours::white);
+        addAndMakeVisible(foldersButton);
+        foldersButton.onClick = [this] { openScanFolders(); };
         addAndMakeVisible(refreshButton);
         refreshButton.onClick = [this] { beginScan(); };
         addChildComponent(progressButton);
@@ -416,7 +691,10 @@ public:
         saveExcel.setEnabled(false);
         saveExcel.onClick = [this] { exportResults(); };
         if (startScan)
+        {
+            scanFolders = readScanFolders(folderSettingsFile);
             beginScan();
+        }
     }
 
     static bool checkFilterLayout()
@@ -449,7 +727,10 @@ public:
                 && header.ratePicker.getY() == header.fields[0].getY()
                 && view.table.getHeaderHeight() == FilterHeader::titleHeight + FilterHeader::filterHeight;
         };
-        if (!aligned() || !view.resetButton.isVisible() || view.resetButton.isEnabled()
+        if (!aligned() || !view.foldersButton.isVisible()
+            || view.foldersButton.getRight() >= view.refreshButton.getX()
+            || view.foldersButton.getY() != view.refreshButton.getY()
+            || !view.resetButton.isVisible() || view.resetButton.isEnabled()
             || view.resetButton.getRight() >= view.saveExcel.getX()
             || view.resetButton.getY() != view.saveExcel.getY()
             || view.saveExcel.getButtonText() != utf8("Экспорт в Excel")
@@ -586,6 +867,7 @@ public:
     {
         stopTimer();
         scanProgress.reset();
+        foldersWindow.reset();
         filterHeader->onLayout = nullptr;
         filterHeader->ratePicker.onChange = nullptr;
         resetButton.onClick = nullptr;
@@ -610,6 +892,7 @@ public:
     {
         auto area = getLocalBounds().reduced(16);
         auto toolbar = area.removeFromTop(32);
+        foldersButton.setBounds(toolbar.removeFromLeft(115).reduced(3));
         refreshButton.setBounds(toolbar.removeFromLeft(102).reduced(3));
         if (progressButton.isVisible())
             progressButton.setBounds(toolbar.removeFromLeft(145).reduced(3));
@@ -856,7 +1139,7 @@ private:
     void updateScanSummary()
     {
         auto summary = signatures.empty()
-                           ? utf8("В стандартных папках VST3 плагины не найдены.")
+                           ? utf8("В выбранных папках плагины VST3 не найдены.")
                            : rowCountText(getNumRows(), static_cast<int>(rows.size()));
         if (cacheWriteFailed)
             summary += utf8(" · кэш не сохранён");
@@ -947,6 +1230,26 @@ private:
         rows.push_back(std::move(row));
     }
 
+    void openScanFolders()
+    {
+        if (foldersWindow == nullptr)
+            foldersWindow = std::make_unique<ScanFoldersWindow>([this](const ScanFolders& selected)
+            {
+                if (selected == scanFolders)
+                    return juce::Result::ok();
+                const auto outcome = writeScanFolders(folderSettingsFile, selected);
+                if (outcome.failed())
+                    return outcome;
+                scanFolders = selected;
+                if (refreshButton.isEnabled())
+                    beginScan();
+                else
+                    rescanAfterCurrent = true;
+                return juce::Result::ok();
+            });
+        foldersWindow->open(scanFolders);
+    }
+
     void setScanRunning(bool running)
     {
         refreshButton.setEnabled(!running);
@@ -987,6 +1290,8 @@ private:
         autoShowProgress = false;
         setScanRunning(false);
         stopTimer();
+        if (std::exchange(rescanAfterCurrent, false))
+            beginScan();
     }
 
     void beginScan()
@@ -998,7 +1303,8 @@ private:
         scanPending = true;
         autoShowProgress = true;
         autoShowAt = juce::Time::getMillisecondCounterHiRes() + 300.0;
-        discovery = std::async(std::launch::async, discoverPlugins);
+        // Each scan uses a snapshot; edits while scanning apply to the next run.
+        discovery = std::async(std::launch::async, discoverPlugins, scanFolders);
         startTimer(50);
     }
 
@@ -1026,7 +1332,8 @@ private:
                 next = 0;
                 status.setText(utf8("Не удалось проверить папки VST3."), juce::dontSendNotification);
                 finishScan();
-                saveExcel.setEnabled(!visibleRows.empty());
+                if (refreshButton.isEnabled())
+                    saveExcel.setEnabled(!visibleRows.empty());
                 return;
             }
             next = 0;
@@ -1082,6 +1389,7 @@ private:
 
     juce::TableListBox table;
     juce::Label status, details;
+    juce::TextButton foldersButton { utf8("Папки VST3") };
     juce::TextButton refreshButton { utf8("Обновить") };
     juce::TextButton progressButton { utf8("Ход сканирования") };
     juce::TextButton resetButton { utf8("Сбросить фильтры") };
@@ -1098,6 +1406,8 @@ private:
     std::map<juce::String, juce::String> signatures;
     juce::XmlElement cache { cacheTag };
     const juce::File cacheFile = pluginCacheFile();
+    const juce::File folderSettingsFile = cacheFile.getSiblingFile("scan-folders.xml");
+    ScanFolders scanFolders;
     bool cacheWriteFailed = false;
     std::unique_ptr<juce::ChildProcess> worker;
     juce::File result;
@@ -1105,9 +1415,10 @@ private:
     int next = 0, sortColumn = 1;
     bool sortAscending = true, scanPending = false;
     const bool showProgressOnDesktop;
-    bool autoShowProgress = false;
+    bool autoShowProgress = false, rescanAfterCurrent = false;
     double autoShowAt = 0.0;
     std::unique_ptr<ScanProgressWindow> scanProgress;
+    std::unique_ptr<ScanFoldersWindow> foldersWindow;
     std::future<ScanPlan> discovery;
     std::unique_ptr<juce::FileChooser> chooser;
 };
@@ -1128,11 +1439,45 @@ public:
     void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
 };
 
+bool checkScanFolders()
+{
+    struct Scratch
+    {
+        juce::File path = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getNonexistentChildFile("vst3-latency-test-folders", "");
+        ~Scratch() { path.deleteRecursively(); }
+    } scratch;
+    const auto included = scratch.path.getChildFile("included; custom");
+    const auto excluded = scratch.path.getChildFile("excluded");
+    if (included.createDirectory().failed() || excluded.createDirectory().failed())
+        return false;
+
+    const auto config = scratch.path.getChildFile("scan-folders.xml");
+    const auto defaults = defaultScanFolders();
+    if (defaults.empty() || readScanFolders(config) != defaults
+        || !ScanFoldersPanel::checkEditing(defaults, included)
+        || writeScanFolders(config, {}).failed() || !readScanFolders(config).empty())
+        return false;
+
+    const auto target = included.getChildFile("test-included.vst3");
+    const auto other = excluded.getChildFile("test-excluded.vst3");
+    if (target.createDirectory().failed() || other.createDirectory().failed())
+        return false;
+    if (writeScanFolders(config, { included }).failed())
+        return false;
+    const auto folders = readScanFolders(config);
+    if (folders != ScanFolders { included })
+        return false;
+    const auto plan = discoverPlugins(folders);
+    return plan.paths.size() == 1 && juce::File(plan.paths[0]) == target
+        && discoverPlugins({}).paths.isEmpty();
+}
+
 class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.3.0"; }
+    const juce::String getApplicationVersion() override { return "1.4.0"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -1142,6 +1487,12 @@ public:
         if (args.size() == 3 && args[0] == workerFlag)
         {
             setApplicationReturnValue(scanBundle(args[1], juce::File(args[2])));
+            quit();
+            return;
+        }
+        if (args.size() == 1 && args[0] == "--check-scan-folders")
+        {
+            setApplicationReturnValue(checkScanFolders() ? 0 : 1);
             quit();
             return;
         }
