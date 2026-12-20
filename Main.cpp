@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "WavesInventory.h"
+
 namespace latencyScanTrace
 {
     thread_local std::function<void(const char*, int)> callback;
@@ -131,8 +133,13 @@ private:
 
     void initialiseBundle()
     {
+        const juce::File module(path);
+        const bool waveShell = wavesInventory::isShell(module);
+        const auto inventory = waveShell ? wavesInventory::read(module) : wavesInventory::Inventory{};
         auto saved = juce::parseXML(result);
-        if (saved != nullptr && hasActiveMeasurement(*saved))
+        if (saved != nullptr && hasActiveMeasurement(*saved)
+            && (!waveShell || (inventory.bundles > 0
+                && saved->getStringAttribute("wavesInventory") == inventory.fingerprint)))
         {
             output = std::move(saved);
             const int task = output->getIntAttribute("next");
@@ -160,6 +167,26 @@ private:
                 finish(0);
             return;
         }
+        if (waveShell)
+        {
+            output->setAttribute("wavesInventory", inventory.fingerprint);
+            output->setAttribute("wavesFolder", inventory.directory.getFullPathName());
+            if (inventory.bundles == 0)
+            {
+                const auto message = inventory.directory != juce::File()
+                    ? utf8("В папке Waves нет установленных пакетов .bundle")
+                    : inventory.ambiguous
+                        ? utf8("Не удалось определить версию WaveShell для списка установленных плагинов")
+                        : inventory.version > 0
+                            ? utf8("Не найдена папка Waves Plug-Ins V") + juce::String(inventory.version)
+                            : utf8("Не найдена папка с установленными плагинами Waves");
+                output->setAttribute("wavesMessage", message);
+                output->setAttribute("phase", "waves-filtered");
+                if (checkpoint())
+                    finish(0);
+                return;
+            }
+        }
         if (!checkpoint())
             return;
 
@@ -175,8 +202,18 @@ private:
             };
             format.findAllTypesForFile(types, path);
         }
+        juce::StringArray unmatched;
+        int skipped = 0;
         for (const auto* type : types)
         {
+            if (waveShell && !inventory.contains(type->name) && !inventory.contains(type->descriptiveName))
+            {
+                if (unmatched.size() < 8 && type->name.isNotEmpty())
+                    unmatched.addIfNotAlreadyThere(type->name);
+                ++skipped;
+                continue;
+            }
+
             auto* row = output->createNewChildElement("plugin");
             row->setAttribute("name", type->name);
             row->setAttribute("vendor", type->manufacturerName);
@@ -185,8 +222,17 @@ private:
         }
 
         output->setAttribute("next", 0);
-        output->setAttribute("phase", types.isEmpty() ? "empty" : "measuring");
-        if (checkpoint() && types.isEmpty())
+        const bool haveEffects = output->getNumChildElements() > 0;
+        if (waveShell && skipped > 0)
+        {
+            output->setAttribute("wavesSkipped", skipped);
+            output->setAttribute("wavesExamples", unmatched.joinIntoString(", "));
+        }
+        const bool noneMatched = waveShell && !types.isEmpty() && !haveEffects;
+        if (noneMatched)
+            output->setAttribute("wavesMessage", utf8("WaveShell не вернул эффектов, совпадающих с установленными пакетами"));
+        output->setAttribute("phase", haveEffects ? "measuring" : noneMatched ? "waves-filtered" : "empty");
+        if (checkpoint() && !haveEffects)
             finish(0);
     }
 
@@ -329,6 +375,12 @@ juce::String bundleSignature(const juce::File& bundle)
     for (const auto& entry : juce::RangedDirectoryIterator(
              bundle, true, "*", juce::File::findFiles, juce::File::FollowSymlinks::noCycles))
         record(entry.getFile());
+    if (wavesInventory::isShell(bundle))
+    {
+        const auto inventory = wavesInventory::read(bundle);
+        // Installing or removing a Waves bundle must invalidate a cached WaveShell even if its binary did not change.
+        metadata.add("waves-installed-v1|" + inventory.fingerprint);
+    }
     metadata.sort(false);
     return juce::String::toHexString(metadata.joinIntoString("\n").hashCode64());
 }
@@ -1484,8 +1536,7 @@ private:
 
     bool isWaveShell() const
     {
-        return next > 0 && next <= paths.size()
-            && juce::File(paths[next - 1]).getFileName().startsWithIgnoreCase("waveshell");
+        return next > 0 && next <= paths.size() && wavesInventory::isShell(juce::File(paths[next - 1]));
     }
 
     bool launchWorker(const juce::String& path)
@@ -1535,6 +1586,20 @@ private:
         worker.reset();
         const bool done = !timedOut && exitCode == 0 && phase == "done";
         const bool stalled = timedOut || exitCode != 0;
+
+        if (enableScanLog && xml != nullptr && !stalled && xml->getIntAttribute("wavesSkipped") > 0)
+        {
+            auto note = utf8("Без совпадения с установленными .bundle: ")
+                + juce::String(xml->getIntAttribute("wavesSkipped")) + utf8("; включено: ")
+                + juce::String(xml->getNumChildElements());
+            const auto directory = xml->getStringAttribute("wavesFolder");
+            const auto examples = xml->getStringAttribute("wavesExamples");
+            if (directory.isNotEmpty())
+                note += utf8(" · папка ") + directory;
+            if (examples.isNotEmpty())
+                note += utf8(" · примеры пропущенных: ") + examples;
+            logScanIssue(path, note);
+        }
 
         if (!stalled && phase == "ara-only")
         {
@@ -1592,6 +1657,8 @@ private:
             auto reason = utf8("Сбой загрузки VST3 (код ") + juce::String(static_cast<juce::int64>(exitCode)) + ")";
             if (timedOut)
                 reason = utf8("Тайм-аут перечисления VST3");
+            else if (phase == "waves-filtered" && exitCode == 0)
+                reason = xml->getStringAttribute("wavesMessage");
             else if (phase == "empty" && exitCode == 0)
                 reason = isWaveShell() ? utf8("WaveShell не вернул плагины") : utf8("Пакет не вернул плагины VST3");
             else if (phase == "enumerating")
@@ -1921,11 +1988,48 @@ bool checkScanRecovery()
         && !plugin->hasAttribute("hz96000") && plugin->getStringAttribute("diagnostic").isNotEmpty();
 }
 
+bool checkWavesInstalled()
+{
+    struct Scratch
+    {
+        juce::File path = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getNonexistentChildFile("vst3-latency-test-waves", "");
+        ~Scratch() { path.deleteRecursively(); }
+    } scratch;
+    const auto root = scratch.path.getChildFile("Waves");
+    const auto v17 = root.getChildFile("Plug-Ins V17");
+    const auto v16 = root.getChildFile("Plug-Ins V16");
+    const auto waves17 = root.getChildFile("WaveShells V17").getChildFile("WaveShell1-VST3 17.1_x64.vst3");
+    const auto wavesUnknown = root.getChildFile("WaveShells V17").getChildFile("WaveShell1-VST3.vst3");
+    const auto cla = v17.getChildFile("CLA-2A.bundle");
+    if (cla.createDirectory().failed() || v17.getChildFile("Waves Tune.bundle").createDirectory().failed()
+        || v17.getChildFile("H-Reverb.bundle").createDirectory().failed()
+        || v16.getChildFile("C6.bundle").createDirectory().failed())
+        return false;
+
+    const juce::Array<juce::File> roots { root };
+    const auto first = wavesInventory::read(waves17, roots);
+    if (first.directory != v17 || first.version != 17 || first.bundles != 3
+        || !first.contains("CLA-2A Mono") || !first.contains("Waves Tune Mono/Stereo")
+        || !first.contains("H-Reverb Long Stereo") || first.contains("Waves Tune Real-Time Stereo")
+        || first.contains("C6 stereo") || first.contains("CLA-76 Stereo")
+        || !wavesInventory::read(wavesUnknown, roots).ambiguous)
+        return false;
+
+    const auto oldSignature = bundleSignature(waves17);
+    if (!cla.deleteRecursively())
+        return false;
+    const auto second = wavesInventory::read(waves17, roots);
+    return second.bundles == 2 && !second.contains("CLA-2A Stereo")
+        && second.fingerprint != first.fingerprint
+        && bundleSignature(waves17) != oldSignature;
+}
+
 class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.4.3"; }
+    const juce::String getApplicationVersion() override { return "1.4.4"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -1948,6 +2052,12 @@ public:
         if (args.size() == 1 && args[0] == "--check-scan-recovery")
         {
             setApplicationReturnValue(checkScanRecovery() ? 0 : 1);
+            quit();
+            return;
+        }
+        if (args.size() == 1 && args[0] == "--check-waves-installed")
+        {
+            setApplicationReturnValue(checkWavesInstalled() ? 0 : 1);
             quit();
             return;
         }

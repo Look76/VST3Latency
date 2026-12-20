@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(VST3Latency VERSION 1.4.3 LANGUAGES C CXX)
+project(VST3Latency VERSION 1.4.4 LANGUAGES C CXX)
 
 if(MSVC)
     # A portable Release executable should not require a separate VC runtime setup.
@@ -19,7 +19,7 @@ set(vst3_latency_icon "${CMAKE_CURRENT_SOURCE_DIR}/AppIcon.png")
 juce_add_gui_app(VST3Latency
     PRODUCT_NAME "VST3 Latency"
     ICON_BIG "${vst3_latency_icon}"
-    VERSION 1.4.3
+    VERSION 1.4.4
     BUNDLE_ID com.vst3latency.desktop
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "A VST3 plug-in may request audio input during scanning. VST3 Latency does not use the microphone to measure latency.")

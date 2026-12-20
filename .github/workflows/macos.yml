@@ -1,7 +1,7 @@
 name: Build macOS app
 on:
   push:
-    branches: [main, wave-progress-v1.4.3]
+    branches: [main, waves-installed-v1.4.4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +30,7 @@ jobs:
           "$exe" --check-filter-layout
           "$exe" --check-scan-progress
           "$exe" --check-scan-folders
+          "$exe" --check-waves-installed
           "$exe" --check-scan-recovery
           "$exe" --check-export "$test_dir"
           python3 tests/check_excel.py "$test_dir/results.xlsx"

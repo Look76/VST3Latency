@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, wave-progress-v1.4.3]
+    branches: [main, waves-installed-v1.4.4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,12 +35,24 @@ jobs:
           Run-App '--check-filter-layout'
           Run-App '--check-scan-progress'
           Run-App '--check-scan-folders'
+          Run-App '--check-waves-installed'
           Run-App '--check-scan-recovery'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'not a plugin.vst3'), $workerResult)
           $fixture = (Resolve-Path 'build/VST3MetadataFixture_artefacts/Release/VST3/Latency Metadata Fixture.vst3').Path
           Get-ChildItem -LiteralPath $fixture -Filter moduleinfo.json -Recurse | Remove-Item -Force
           $fixtureResult = Join-Path $dir 'fixture result.xml'
           Run-App ('--scan-bundle "{0}" "{1}"' -f $fixture, $fixtureResult)
+          $wavesRoot = Join-Path $dir 'Waves'
+          $shellDirectory = Join-Path $wavesRoot 'WaveShells V17'
+          $inventoryDirectory = Join-Path $wavesRoot 'Plug-Ins V17'
+          New-Item -ItemType Directory -Force $shellDirectory, $inventoryDirectory | Out-Null
+          $shell = Join-Path $shellDirectory 'WaveShell1-VST3 17.1_x64.vst3'
+          Copy-Item -LiteralPath $fixture -Destination $shell -Recurse
+          $skipResult = Join-Path $dir 'waves skip.xml'
+          Run-App ('--scan-bundle "{0}" "{1}"' -f $shell, $skipResult)
+          New-Item -ItemType Directory -Force (Join-Path $inventoryDirectory 'Latency Metadata Fixture.bundle') | Out-Null
+          $wavesResult = Join-Path $dir 'waves measured.xml'
+          Run-App ('--scan-bundle "{0}" "{1}"' -f $shell, $wavesResult)
           $araResult = Join-Path $dir 'ara result.xml'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'RX 11 Spectral Editor.vst3'), $araResult)
           Run-App ('--check-export "{0}"' -f $dir)
@@ -60,6 +72,12 @@ jobs:
           assert fixture.attrib["phase"] == "done" and fixture.attrib["enumerationStage"] == "readEffectMetadata"
           assert len(fixture) == 1 and fixture[0].attrib["name"] == "Latency Metadata Fixture"
           assert all(fixture[0].attrib["hz" + str(rate)] == "96" for rate in [44100, 48000, 88200, 96000])
+          waves_skip = ET.parse(directory / "waves skip.xml").getroot()
+          assert waves_skip.attrib["phase"] == "waves-filtered" and len(waves_skip) == 0
+          waves_measured = ET.parse(directory / "waves measured.xml").getroot()
+          assert waves_measured.attrib["phase"] == "done" and len(waves_measured) == 1
+          assert waves_measured[0].attrib["name"] == "Latency Metadata Fixture"
+          assert waves_measured[0].attrib["hz96000"] == "96"
           ara = ET.parse(directory / "ara result.xml").getroot()
           assert ara.attrib["phase"] == "ara-only" and ara[0].attrib["category"] == "ARA"
           '@ | python - $exe $dir
