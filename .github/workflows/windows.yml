@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, windows-x64-and-count]
+    branches: [main, column-filters-v1.0.8]
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,6 +31,7 @@ jobs:
           }
           $workerResult = Join-Path $dir 'worker result.xml'
           Run-App '--check-filters'
+          Run-App '--check-filter-layout'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'not a plugin.vst3'), $workerResult)
           Run-App ('--check-export "{0}"' -f $dir)
           @'
@@ -45,7 +46,7 @@ jobs:
           assert struct.unpack_from("<H", binary, pe+4)[0] == 0x8664
           assert ET.parse(directory / "worker result.xml").getroot().tag == "scan"
           text = (directory / "results.txt").read_text(encoding="utf-8-sig")
-          assert "Test & XML\tExample\tFx|Delay\t10,000000\t441\t10,000000\t882" in text
+          assert "Test & XML\tExample\tDelay\t10,000000\t441\t10,000000\t882" in text
           with zipfile.ZipFile(directory / "results.xlsx") as archive:
               assert archive.testzip() is None
               for name in archive.namelist():
