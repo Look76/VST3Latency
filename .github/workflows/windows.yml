@@ -53,6 +53,19 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $inventoryDirectory 'Latency Metadata Fixture.bundle') | Out-Null
           $wavesResult = Join-Path $dir 'waves measured.xml'
           Run-App ('--scan-bundle "{0}" "{1}"' -f $shell, $wavesResult)
+          $wavesResume = Join-Path $dir 'waves resume.xml'
+          [xml]$journal = Get-Content -Raw -LiteralPath $wavesResult
+          $journal.DocumentElement.SetAttribute('phase', 'measuring')
+          $journal.DocumentElement.SetAttribute('sourceSignature', 'test-checkpoint')
+          $journal.DocumentElement.SetAttribute('next', '4')
+          $journal.DocumentElement.SetAttribute('active', '1')
+          $first = $journal.DocumentElement.SelectSingleNode('plugin')
+          $second = $first.CloneNode($true)
+          $first.SetAttribute('hz96000', '123')
+          foreach ($rate in '44100', '48000', '88200', '96000') { $second.RemoveAttribute("hz$rate") }
+          [void]$journal.DocumentElement.AppendChild($second)
+          $journal.Save($wavesResume)
+          Run-App ('--scan-bundle "{0}" "{1}" test-checkpoint resume' -f $shell, $wavesResume)
           $araResult = Join-Path $dir 'ara result.xml'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'RX 11 Spectral Editor.vst3'), $araResult)
           Run-App ('--check-export "{0}"' -f $dir)
@@ -78,6 +91,10 @@ jobs:
           assert waves_measured.attrib["phase"] == "done" and len(waves_measured) == 1
           assert waves_measured[0].attrib["name"] == "Latency Metadata Fixture"
           assert waves_measured[0].attrib["hz96000"] == "96"
+          resumed = ET.parse(directory / "waves resume.xml").getroot()
+          assert resumed.attrib["phase"] == "done" and resumed.attrib["next"] == "8"
+          assert len(resumed) == 2 and resumed[0].attrib["hz96000"] == "123"
+          assert all(resumed[1].attrib["hz" + str(rate)] == "96" for rate in [44100, 48000, 88200, 96000])
           ara = ET.parse(directory / "ara result.xml").getroot()
           assert ara.attrib["phase"] == "ara-only" and ara[0].attrib["category"] == "ARA"
           '@ | python - $exe $dir

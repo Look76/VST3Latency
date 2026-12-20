@@ -101,8 +101,10 @@ bool hasActiveMeasurement(const juce::XmlElement& xml)
 class BundleScanner final : private juce::Timer
 {
 public:
-    BundleScanner(juce::String modulePath, juce::File destination)
-        : path(std::move(modulePath)), result(std::move(destination))
+    BundleScanner(juce::String modulePath, juce::File destination,
+                  juce::String signature = {}, bool skipActiveMeasurement = true)
+        : path(std::move(modulePath)), result(std::move(destination)),
+          sourceSignature(std::move(signature)), skipActive(skipActiveMeasurement)
     {
         startTimer(1);
     }
@@ -137,23 +139,42 @@ private:
         const bool waveShell = wavesInventory::isShell(module);
         const auto inventory = waveShell ? wavesInventory::read(module) : wavesInventory::Inventory{};
         auto saved = juce::parseXML(result);
-        if (saved != nullptr && hasActiveMeasurement(*saved)
-            && (!waveShell || (inventory.bundles > 0
-                && saved->getStringAttribute("wavesInventory") == inventory.fingerprint)))
+        bool resumeWave = false;
+        if (waveShell && saved != nullptr && saved->hasTagName("scan")
+            && inventory.bundles > 0 && saved->getStringAttribute("wavesInventory") == inventory.fingerprint
+            && saved->getStringAttribute("sourceSignature") == sourceSignature
+            && saved->getStringAttribute("sourcePath") == path)
+        {
+            const auto phase = saved->getStringAttribute("phase");
+            const int cursor = saved->getIntAttribute("next", -1);
+            const int total = saved->getNumChildElements() * static_cast<int>(rates.size());
+            if (phase == "done" && total > 0 && cursor == total)
+            {
+                finish(0);
+                return;
+            }
+            resumeWave = phase == "measuring" && total > 0 && cursor >= 0 && cursor <= total;
+        }
+        if (resumeWave || (!waveShell && saved != nullptr && hasActiveMeasurement(*saved)))
         {
             output = std::move(saved);
-            const int task = output->getIntAttribute("next");
-            auto* row = output->getChildElement(task / static_cast<int>(rates.size()));
-            markFailure(*row, static_cast<size_t>(task) % rates.size(),
-                        utf8("Предыдущий замер прервался; частота пропущена."));
-            output->setAttribute("interrupted", output->getIntAttribute("interrupted") + 1);
-            output->setAttribute("next", task + 1);
+            if (skipActive && hasActiveMeasurement(*output))
+            {
+                const int task = output->getIntAttribute("next");
+                auto* row = output->getChildElement(task / static_cast<int>(rates.size()));
+                markFailure(*row, static_cast<size_t>(task) % rates.size(),
+                            utf8("Предыдущий замер прервался; частота пропущена."));
+                output->setAttribute("interrupted", output->getIntAttribute("interrupted") + 1);
+                output->setAttribute("next", task + 1);
+            }
             output->setAttribute("active", false);
             checkpoint();
             return;
         }
 
         output = std::make_unique<juce::XmlElement>("scan");
+        output->setAttribute("sourceSignature", sourceSignature);
+        output->setAttribute("sourcePath", path);
         output->setAttribute("phase", "enumerating");
         if (isKnownAaraOnly(path))
         {
@@ -294,6 +315,8 @@ private:
 
     juce::String path;
     juce::File result;
+    juce::String sourceSignature;
+    bool skipActive;
     juce::VST3PluginFormat format;
     std::unique_ptr<juce::XmlElement> output;
 };
@@ -481,6 +504,21 @@ juce::String scanProgressDetail(const juce::XmlElement& checkpoint)
     return utf8("Плагин: ") + name + utf8(" · ") + rateLabel(static_cast<size_t>(task % ratesPerPlugin));
 }
 
+struct ShellPluginProgress
+{
+    int completed = 0, total = 0;
+};
+
+ShellPluginProgress shellPluginProgress(const juce::XmlElement& checkpoint)
+{
+    const auto phase = checkpoint.getStringAttribute("phase");
+    if (phase != "measuring" && phase != "done")
+        return {};
+    const int total = checkpoint.getNumChildElements();
+    const int cursor = checkpoint.getIntAttribute("next", 0);
+    return { juce::jlimit(0, total, cursor / static_cast<int>(rates.size())), total };
+}
+
 class ScanProgressPanel final : public juce::Component
 {
 public:
@@ -504,13 +542,18 @@ public:
     }
 
     void update(bool discovering, int completed, int total, const juce::String& current,
-                const juce::String& currentDetail)
+                const juce::String& currentDetail, ShellPluginProgress shell)
     {
-        fraction = discovering ? -1.0 : total > 0 ? juce::jlimit(0.0, 1.0, completed / static_cast<double>(total)) : 1.0;
-        title.setText(discovering ? utf8("Поиск установленных VST3…")
-                                 : utf8("Проверено пакетов: ") + juce::String(completed)
-                                       + utf8(" из ") + juce::String(total),
-                      juce::dontSendNotification);
+        const double shellFraction = shell.total > 0 ? shell.completed / static_cast<double>(shell.total) : 0.0;
+        fraction = discovering ? -1.0 : total > 0
+            ? juce::jlimit(0.0, 1.0, (completed + shellFraction) / total) : 1.0;
+        auto heading = discovering ? utf8("Поиск установленных VST3…")
+                                  : utf8("Проверено пакетов: ") + juce::String(completed)
+                                        + utf8(" из ") + juce::String(total);
+        if (!discovering && shell.total > 0)
+            heading += utf8(" · Плагинов: ") + juce::String(shell.completed)
+                       + utf8(" из ") + juce::String(shell.total);
+        title.setText(heading, juce::dontSendNotification);
         file.setText(current, juce::dontSendNotification);
         file.setTooltip(current);
         detail.setText(currentDetail, juce::dontSendNotification);
@@ -1155,6 +1198,12 @@ public:
         view.refreshProgressWindow();
         if (view.scanProgress->panel->getDetailText() != utf8("Плагин: Effect B · 48 кГц"))
             return false;
+        view.workerShellProgress = shellPluginProgress(shell);
+        view.refreshProgressWindow();
+        if (view.workerShellProgress.completed != 1 || view.workerShellProgress.total != 2
+            || view.scanProgress->panel->progress() != 0.25)
+            return false;
+        view.workerShellProgress = {};
         shell.setAttribute("next", 8);
         if (scanProgressDetail(shell) != utf8("Сохранение результатов…"))
             return false;
@@ -1192,7 +1241,8 @@ public:
             if (worker->isRunning())
                 worker->kill();
         }
-        result.deleteFile();
+        if (!durableWaveCheckpoint)
+            result.deleteFile();
         table.setModel(nullptr);
     }
 
@@ -1539,12 +1589,14 @@ private:
         return next > 0 && next <= paths.size() && wavesInventory::isShell(juce::File(paths[next - 1]));
     }
 
-    bool launchWorker(const juce::String& path)
+    bool launchWorker(const juce::String& path, bool skipActive = false)
     {
         worker = std::make_unique<juce::ChildProcess>();
+        const auto found = signatures.find(path);
+        const auto signature = found != signatures.end() ? found->second : juce::String("-");
         const juce::StringArray command {
             juce::File::getSpecialLocation(juce::File::currentExecutableFile).getFullPathName(),
-            workerFlag, path, result.getFullPathName()
+            workerFlag, path, result.getFullPathName(), signature, skipActive ? "skip-active" : "resume"
         };
         if (!worker->start(command, 0))
         {
@@ -1553,6 +1605,15 @@ private:
         }
         checkpointTime = result.getLastModificationTime();
         workerDetail = utf8("Чтение списка плагинов…");
+        workerShellProgress = {};
+        if (isWaveShell())
+            if (const auto xml = juce::parseXML(result); xml != nullptr
+                && xml->getStringAttribute("sourceSignature") == signature
+                && xml->getStringAttribute("sourcePath") == path)
+            {
+                workerDetail = scanProgressDetail(*xml);
+                workerShellProgress = shellPluginProgress(*xml);
+            }
         deadline = juce::Time::getMillisecondCounterHiRes() + (isWaveShell() ? 180000.0 : 60000.0);
         return true;
     }
@@ -1569,9 +1630,12 @@ private:
         if (xml != nullptr)
         {
             const auto nextDetail = scanProgressDetail(*xml);
-            if (workerDetail != nextDetail)
+            const auto counts = isWaveShell() ? shellPluginProgress(*xml) : ShellPluginProgress{};
+            if (workerDetail != nextDetail || counts.completed != workerShellProgress.completed
+                || counts.total != workerShellProgress.total)
             {
                 workerDetail = nextDetail;
+                workerShellProgress = counts;
                 refreshProgressWindow();
             }
         }
@@ -1618,7 +1682,7 @@ private:
                 logScanIssue(path, (timedOut ? utf8("Тайм-аут замера: ") : utf8("Сбой замера: "))
                     + row->getStringAttribute("name") + ", " + rateLabel(rate));
             ++recoveryAttempts;
-            if (launchWorker(path))
+            if (launchWorker(path, true))
                 return true;
         }
 
@@ -1677,7 +1741,10 @@ private:
             recordFailure(path, reason);
         }
 
-        result.deleteFile();
+        const bool keepPartial = durableWaveCheckpoint && !done && phase == "measuring"
+            && xml != nullptr && shellPluginProgress(*xml).completed > 0;
+        if (!keepPartial)
+            result.deleteFile();
         refresh();
         return false;
     }
@@ -1719,7 +1786,8 @@ private:
         const auto current = worker != nullptr && next > 0
             ? juce::File(paths[next - 1]).getFileName() : juce::String{};
         scanProgress->panel->update(scanPending, completed, paths.size(), current,
-                                    worker != nullptr ? workerDetail : juce::String{});
+                                    worker != nullptr ? workerDetail : juce::String{},
+                                    worker != nullptr ? workerShellProgress : ShellPluginProgress{});
     }
 
     void openScanProgress()
@@ -1827,11 +1895,33 @@ private:
         status.setText(utf8("Сканирование ") + juce::String(next) + utf8(" из ")
                            + juce::String(paths.size()) + utf8(" · ") + juce::File(path).getFileName(),
                        juce::dontSendNotification);
-        result = juce::File::createTempFile(".xml");
+        durableWaveCheckpoint = false;
+        if (isWaveShell())
+        {
+            const auto directory = cacheFile.getSiblingFile("waves-progress");
+            if (directory.createDirectory().wasOk())
+            {
+                auto key = path;
+               #if JUCE_WINDOWS
+                key = key.toLowerCase();
+               #endif
+                result = directory.getChildFile(juce::String::toHexString(key.hashCode64()) + ".xml");
+                durableWaveCheckpoint = true;
+            }
+            else
+            {
+                result = juce::File::createTempFile(".xml");
+                if (enableScanLog)
+                    logScanIssue(path, utf8("Не удалось создать папку для сохранения хода WaveShell."));
+            }
+        }
+        else
+            result = juce::File::createTempFile(".xml");
         recoveryAttempts = 0;
         if (!launchWorker(path))
         {
-            result.deleteFile();
+            if (!durableWaveCheckpoint)
+                result.deleteFile();
             recordFailure(path, utf8("Не удалось запустить процесс сканирования"));
             refresh();
         }
@@ -1866,6 +1956,8 @@ private:
     double deadline = 0;
     juce::Time checkpointTime;
     juce::String workerDetail;
+    ShellPluginProgress workerShellProgress;
+    bool durableWaveCheckpoint = false;
     int next = 0, sortColumn = 1, recoveryAttempts = 0;
     bool sortAscending = true, scanPending = false;
     const bool showProgressOnDesktop, enableScanLog;
@@ -2044,9 +2136,11 @@ public:
             return;
         }
        #endif
-        if (args.size() == 3 && args[0] == workerFlag)
+        if ((args.size() == 3 || args.size() == 5) && args[0] == workerFlag)
         {
-            bundleScanner = std::make_unique<BundleScanner>(args[1], juce::File(args[2]));
+            const auto signature = args.size() == 5 ? args[3] : juce::String{};
+            const bool skipActive = args.size() == 3 || args[4] == "skip-active";
+            bundleScanner = std::make_unique<BundleScanner>(args[1], juce::File(args[2]), signature, skipActive);
             return;
         }
         if (args.size() == 1 && args[0] == "--check-scan-recovery")
