@@ -15,13 +15,22 @@ FetchContent_Declare(JUCE
                   -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchJuceVst3.cmake")
 FetchContent_MakeAvailable(JUCE)
 
+set(vst3_latency_icon "${CMAKE_CURRENT_SOURCE_DIR}/AppIcon.png")
 juce_add_gui_app(VST3Latency
     PRODUCT_NAME "VST3 Latency"
-    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/AppIcon.png"
+    ICON_BIG "${vst3_latency_icon}"
     VERSION 1.4.3
     BUNDLE_ID com.vst3latency.desktop
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "A VST3 plug-in may request audio input during scanning. VST3 Latency does not use the microphone to measure latency.")
+if(WIN32)
+    juce_add_binary_data(VST3LatencyIcon
+        HEADER_NAME VST3LatencyIconData.h
+        NAMESPACE VST3LatencyIconData
+        SOURCES "${vst3_latency_icon}")
+    target_link_libraries(VST3Latency PRIVATE VST3LatencyIcon shell32)
+endif()
+
 target_sources(VST3Latency PRIVATE Main.cpp)
 target_compile_features(VST3Latency PRIVATE cxx_std_17)
 if(MSVC)

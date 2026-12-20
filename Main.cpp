@@ -1,5 +1,14 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX 1
+ #endif
+ #include <windows.h>
+ #include <shellapi.h>
+ #include "VST3LatencyIconData.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -23,6 +32,22 @@ namespace latencyScanTrace
 
 namespace {
 juce::String utf8(const char* value) { return juce::String::fromUTF8(value); }
+
+void applyWindowsAppIcon(juce::DocumentWindow& window)
+{
+   #if JUCE_WINDOWS
+    const auto icon = juce::ImageCache::getFromMemory(VST3LatencyIconData::AppIcon_png,
+                                                      VST3LatencyIconData::AppIcon_pngSize);
+    if (icon.isValid())
+    {
+        window.setIcon(icon);
+        if (auto* peer = window.getPeer())
+            peer->setIcon(icon);
+    }
+   #else
+    juce::ignoreUnused(window);
+   #endif
+}
 
 constexpr std::array<int, 4> rates { 44100, 48000, 88200, 96000 };
 constexpr int latencyColumn = 4;
@@ -688,6 +713,7 @@ public:
         {
             panel->setFolders(folders);
             setVisible(true);
+            applyWindowsAppIcon(*this);
         }
         toFront(true);
     }
@@ -1639,7 +1665,10 @@ private:
         refreshProgressWindow();
         scanProgress->setVisible(true);
         if (showProgressOnDesktop)
+        {
+            applyWindowsAppIcon(*scanProgress);
             scanProgress->toFront(true);
+        }
     }
 
     void finishScan()
@@ -1784,18 +1813,39 @@ private:
 class Window final : public juce::DocumentWindow
 {
 public:
-    Window() : DocumentWindow("VST3 Latency", juce::Colour(0xff171b22), allButtons)
+    explicit Window(bool scanOnOpen = true) : DocumentWindow("VST3 Latency", juce::Colour(0xff171b22), allButtons)
     {
         setUsingNativeTitleBar(true);
-        setContentOwned(new Results, false);
+        setContentOwned(new Results(scanOnOpen), false);
         setResizable(true, false);
         setResizeLimits(830, 280, 2400, 1600);
         centreWithSize(940, 560);
         setVisible(true);
+        applyWindowsAppIcon(*this);
     }
 
     void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
 };
+
+#if JUCE_WINDOWS
+bool checkWindowsIcon()
+{
+    const auto executable = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+    const auto path = executable.getFullPathName();
+    const auto iconCount = ExtractIconExW(path.toWideCharPointer(), -1, nullptr, nullptr, 0);
+    if (iconCount == 0 || iconCount == static_cast<UINT>(-1))
+        return false;
+
+    Window view(false);
+    const auto* peer = view.getPeer();
+    if (peer == nullptr)
+        return false;
+    auto* handle = static_cast<HWND>(peer->getNativeHandle());
+    return handle != nullptr
+        && SendMessageW(handle, WM_GETICON, ICON_BIG, 0) != 0
+        && SendMessageW(handle, WM_GETICON, ICON_SMALL, 0) != 0;
+}
+#endif
 
 bool checkScanFolders()
 {
@@ -1882,6 +1932,14 @@ public:
     void initialise(const juce::String&) override
     {
         const auto args = getCommandLineParameterArray();
+       #if JUCE_WINDOWS
+        if (args.size() == 1 && args[0] == "--check-windows-icon")
+        {
+            setApplicationReturnValue(checkWindowsIcon() ? 0 : 1);
+            quit();
+            return;
+        }
+       #endif
         if (args.size() == 3 && args[0] == workerFlag)
         {
             bundleScanner = std::make_unique<BundleScanner>(args[1], juce::File(args[2]));

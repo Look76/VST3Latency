@@ -30,6 +30,7 @@ jobs:
             if ($process.ExitCode -ne 0) { throw "App test failed: $parameters" }
           }
           $workerResult = Join-Path $dir 'worker result.xml'
+          Run-App '--check-windows-icon'
           Run-App '--check-filters'
           Run-App '--check-filter-layout'
           Run-App '--check-scan-progress'
