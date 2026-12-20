@@ -145,6 +145,8 @@ public:
         addAndMakeVisible(filterRow);
         for (auto& field : fields)
             filterRow.addChildComponent(field);
+        filterRow.addAndMakeVisible(resetButton);
+        resetButton.setEnabled(false);
     }
 
     ~FilterHeader() override
@@ -158,19 +160,60 @@ public:
     {
         juce::TableHeaderComponent::resized();
         filterRow.setBounds(0, titleHeight, getWidth(), filterHeight);
+        int rightmost = 0;
+        std::array<juce::Rectangle<int>, 3> occupied {};
         for (size_t i = 0; i < fields.size(); ++i)
         {
             const auto index = getIndexOfColumnId(static_cast<int>(i) + 1, true);
             auto& field = fields[i];
             field.setVisible(index >= 0);
             if (index >= 0)
-                field.setBounds(getColumnPosition(index).withY(0).withHeight(filterHeight).reduced(3));
+            {
+                occupied[i] = getColumnPosition(index).withY(0).withHeight(filterHeight);
+                rightmost = juce::jmax(rightmost, occupied[i].getRight());
+                field.setBounds(occupied[i].reduced(3));
+            }
         }
+
+        constexpr int preferredWidth = 154, minimumWidth = 126;
+        auto buttonArea = juce::Rectangle<int>(rightmost, 0,
+            juce::jmax(0, getWidth() - rightmost), filterHeight);
+        if (buttonArea.getWidth() < minimumWidth)
+        {
+            // If columns have been reordered, find the largest unoccupied span in the same row.
+            auto spans = occupied;
+            std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) { return a.getX() < b.getX(); });
+            int cursor = 0;
+            for (const auto& span : spans)
+            {
+                if (span.isEmpty())
+                    continue;
+                if (span.getX() - cursor > buttonArea.getWidth())
+                    buttonArea = { cursor, 0, span.getX() - cursor, filterHeight };
+                cursor = span.getRight();
+            }
+            if (buttonArea.getWidth() < minimumWidth)
+            {
+                // Both latency columns may be hidden. Keep the button reachable by sharing a wide filter's cell.
+                const auto widest = std::max_element(occupied.begin(), occupied.end(),
+                    [](const auto& a, const auto& b) { return a.getWidth() < b.getWidth(); });
+                if (widest->getWidth() >= minimumWidth + 64)
+                {
+                    auto column = *widest;
+                    buttonArea = column.removeFromRight(minimumWidth);
+                    fields[static_cast<size_t>(widest - occupied.begin())].setBounds(column.reduced(3));
+                }
+            }
+        }
+        const auto buttonWidth = juce::jmin(buttonArea.getWidth(), preferredWidth);
+        resetButton.setVisible(buttonWidth > 6);
+        resetButton.setBounds(buttonArea.withWidth(buttonWidth).reduced(3));
         if (onLayout)
             onLayout();
     }
 
     std::array<FilterEditor, 3> fields;
+    juce::TextButton resetButton { utf8("Сбросить фильтры") };
     std::function<void()> onLayout;
 
 private:
@@ -266,6 +309,7 @@ public:
             suggestionBox.addChildComponent(button);
         }
         header.onLayout = [this] { positionSuggestions(); };
+        header.resetButton.onClick = [this] { resetFilters(); };
         status.setJustificationType(juce::Justification::centredLeft);
         details.setText(utf8("В ячейках указаны миллисекунды и сэмплы. «—» означает, что задержку получить не удалось."),
                         juce::dontSendNotification);
@@ -306,7 +350,9 @@ public:
             }
             return view.table.getHeaderHeight() == FilterHeader::titleHeight + FilterHeader::filterHeight;
         };
-        if (!aligned())
+        if (!aligned() || !header.resetButton.isVisible() || header.resetButton.isEnabled()
+            || header.resetButton.getX() <= header.fields[2].getRight()
+            || header.resetButton.getY() != header.fields[2].getY())
             return false;
         header.moveColumn(3, 0);
         header.setColumnWidth(2, 185);
@@ -328,15 +374,31 @@ public:
             return false;
         header.fields[2].setText("d", false);
         view.showSuggestions(2);
-        return view.suggestionBox.isVisible()
-            && view.suggestionKey(2, juce::KeyPress(juce::KeyPress::escapeKey))
-            && !view.suggestionBox.isVisible();
+        if (!view.suggestionBox.isVisible()
+            || !view.suggestionKey(2, juce::KeyPress(juce::KeyPress::escapeKey))
+            || view.suggestionBox.isVisible())
+            return false;
+
+        view.sortOrderChanged(2, false);
+        header.fields[0].setText("tube", false);
+        view.updateVisibleRows();
+        view.showSuggestions(2);
+        if (view.visibleRows.size() != 1 || !header.resetButton.isEnabled() || !view.suggestionBox.isVisible())
+            return false;
+        header.resetButton.onClick();
+        return std::all_of(header.fields.begin(), header.fields.end(),
+                   [](const auto& field) { return field.getText().isEmpty(); })
+            && !view.chosenFilters[1] && !view.suggestionBox.isVisible()
+            && !header.resetButton.isEnabled() && view.visibleRows.size() == 2
+            && view.sortColumn == 2 && !view.sortAscending
+            && view.visibleRows.front().vendor == "Example Audio";
     }
 
     ~Results() override
     {
         stopTimer();
         filterHeader->onLayout = nullptr;
+        filterHeader->resetButton.onClick = nullptr;
         for (auto& field : filterHeader->fields)
         {
             field.onTextChange = nullptr;
@@ -374,6 +436,15 @@ public:
 
 private:
     static constexpr int suggestionHeight = 26;
+
+    void resetFilters()
+    {
+        closeSuggestions();
+        for (auto& field : filterHeader->fields)
+            field.setText({}, false);
+        chosenFilters.fill(false);
+        updateVisibleRows();
+    }
 
     void closeSuggestions()
     {
@@ -579,6 +650,8 @@ private:
         const std::array<juce::String, 3> queries {
             fields[0].getText().trim(), fields[1].getText().trim(), fields[2].getText().trim()
         };
+        filterHeader->resetButton.setEnabled(std::any_of(fields.begin(), fields.end(),
+            [](const auto& field) { return field.getText().isNotEmpty(); }));
         visibleRows.clear();
         std::copy_if(rows.begin(), rows.end(), std::back_inserter(visibleRows), [&](const Row& row)
         {
@@ -801,7 +874,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.0.8"; }
+    const juce::String getApplicationVersion() override { return "1.0.9"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
