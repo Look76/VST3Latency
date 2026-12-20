@@ -57,12 +57,12 @@ jobs:
           [xml]$journal = Get-Content -Raw -LiteralPath $wavesResult
           $journal.DocumentElement.SetAttribute('phase', 'measuring')
           $journal.DocumentElement.SetAttribute('sourceSignature', 'test-checkpoint')
-          $journal.DocumentElement.SetAttribute('next', '4')
+          $journal.DocumentElement.SetAttribute('next', '2')
           $journal.DocumentElement.SetAttribute('active', '1')
           $first = $journal.DocumentElement.SelectSingleNode('plugin')
           $second = $first.CloneNode($true)
-          $first.SetAttribute('hz96000', '123')
-          foreach ($rate in '44100', '48000', '88200', '96000') { $second.RemoveAttribute("hz$rate") }
+          $first.SetAttribute('hz88200', '123')
+          foreach ($rate in '44100', '88200') { $second.RemoveAttribute("hz$rate") }
           [void]$journal.DocumentElement.AppendChild($second)
           $journal.Save($wavesResume)
           Run-App ('--scan-bundle "{0}" "{1}" test-checkpoint resume' -f $shell, $wavesResume)
@@ -84,17 +84,17 @@ jobs:
           fixture = ET.parse(directory / "fixture result.xml").getroot()
           assert fixture.attrib["phase"] == "done" and fixture.attrib["enumerationStage"] == "readEffectMetadata"
           assert len(fixture) == 1 and fixture[0].attrib["name"] == "Latency Metadata Fixture"
-          assert all(fixture[0].attrib["hz" + str(rate)] == "96" for rate in [44100, 48000, 88200, 96000])
+          assert all(fixture[0].attrib["hz" + str(rate)] == "96" for rate in [44100, 88200])
           waves_skip = ET.parse(directory / "waves skip.xml").getroot()
           assert waves_skip.attrib["phase"] == "waves-filtered" and len(waves_skip) == 0
           waves_measured = ET.parse(directory / "waves measured.xml").getroot()
           assert waves_measured.attrib["phase"] == "done" and len(waves_measured) == 1
           assert waves_measured[0].attrib["name"] == "Latency Metadata Fixture"
-          assert waves_measured[0].attrib["hz96000"] == "96"
+          assert waves_measured[0].attrib["hz88200"] == "96"
           resumed = ET.parse(directory / "waves resume.xml").getroot()
-          assert resumed.attrib["phase"] == "done" and resumed.attrib["next"] == "8"
-          assert len(resumed) == 2 and resumed[0].attrib["hz96000"] == "123"
-          assert all(resumed[1].attrib["hz" + str(rate)] == "96" for rate in [44100, 48000, 88200, 96000])
+          assert resumed.attrib["phase"] == "done" and resumed.attrib["next"] == "4"
+          assert len(resumed) == 2 and resumed[0].attrib["hz88200"] == "123"
+          assert all(resumed[1].attrib["hz" + str(rate)] == "96" for rate in [44100, 88200])
           ara = ET.parse(directory / "ara result.xml").getroot()
           assert ara.attrib["phase"] == "ara-only" and ara[0].attrib["category"] == "ARA"
           '@ | python - $exe $dir

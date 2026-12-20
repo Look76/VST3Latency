@@ -22,12 +22,12 @@ assert [len(row) for row in rows] == [4, 4, 4, 4, 4]
 formats = styles.find("s:cellXfs", ns)
 assert formats[1].attrib["numFmtId"] == "2"
 assert [cell.text for cell in rows[0].findall("s:c/s:is/s:t", ns)] == [
-    "Плагин", "Производитель", "Категория", "Задержка, мс (96 кГц)",
+    "Плагин", "Производитель", "Категория", "Задержка, мс (88,2 кГц)",
 ]
 assert [cell.text for cell in rows[1].findall("s:c/s:is/s:t", ns)] == [
     "Test & XML", "Example", "Delay",
 ]
-for row, expected in zip(rows[1:4], ["4.00", "2.34", "2.40"]):
+for row, expected in zip(rows[1:4], ["4.00", "1.98", "2.00"]):
     cell = row.findall("s:c", ns)[3]
     assert cell.attrib["s"] == "1" and cell.find("s:v", ns).text == expected
 assert rows[4].find("s:c/s:v", ns) is None

@@ -51,7 +51,8 @@ void applyWindowsAppIcon(juce::DocumentWindow& window)
    #endif
 }
 
-constexpr std::array<int, 4> rates { 44100, 48000, 88200, 96000 };
+constexpr std::array<int, 2> rates { 44100, 88200 };
+constexpr auto ratePlan = "44100,88200";
 constexpr int latencyColumn = 4;
 constexpr auto cacheTag = "vst3LatencyCache2";
 
@@ -143,6 +144,7 @@ private:
         if (waveShell && saved != nullptr && saved->hasTagName("scan")
             && inventory.bundles > 0 && saved->getStringAttribute("wavesInventory") == inventory.fingerprint
             && saved->getStringAttribute("sourceSignature") == sourceSignature
+            && saved->getStringAttribute("ratePlan") == ratePlan
             && saved->getStringAttribute("sourcePath") == path)
         {
             const auto phase = saved->getStringAttribute("phase");
@@ -174,6 +176,7 @@ private:
 
         output = std::make_unique<juce::XmlElement>("scan");
         output->setAttribute("sourceSignature", sourceSignature);
+        output->setAttribute("ratePlan", ratePlan);
         output->setAttribute("sourcePath", path);
         output->setAttribute("phase", "enumerating");
         if (isKnownAaraOnly(path))
@@ -1055,11 +1058,9 @@ public:
             || view.resetButton.getRight() >= view.saveExcel.getX()
             || view.resetButton.getY() != view.saveExcel.getY()
             || view.saveExcel.getButtonText() != utf8("Экспорт в Excel")
-            || header.ratePicker.getNumItems() != 4 || header.ratePicker.getSelectedId() != 1
+            || header.ratePicker.getNumItems() != 2 || header.ratePicker.getSelectedId() != 1
             || header.ratePicker.getItemText(0) != utf8("44,1 кГц")
-            || header.ratePicker.getItemText(1) != utf8("48 кГц")
-            || header.ratePicker.getItemText(2) != utf8("88,2 кГц")
-            || header.ratePicker.getItemText(3) != utf8("96 кГц"))
+            || header.ratePicker.getItemText(1) != utf8("88,2 кГц"))
             return false;
         header.moveColumn(3, 0);
         header.setColumnWidth(2, 185);
@@ -1111,15 +1112,15 @@ public:
                 if (samples[i] >= 0)
                     plugin->setAttribute("hz" + juce::String(rates[i]), samples[i]);
         };
-        addExample("Tape A", { 441, 960, 441, 1920 });
-        addExample("Tape B", { 882, 480, 882, 960 });
-        addExample("Tape C", { -1, -1, -1, -1 });
-        addExample("Reverb", { 0, 0, 0, 0 });
+        addExample("Tape A", { 441, 882 });
+        addExample("Tape B", { 882, 441 });
+        addExample("Tape C", { -1, -1 });
+        addExample("Reverb", { 0, 0 });
         view.appendRows(exampleScan, {});
-        if (view.rows.front().samples != std::array<int, rates.size()> { 441, 960, 441, 1920 }
-            || latencyText(view.rows.front().samples[2], 2) != "5.00"
-            || latencyText(225, 3) != "2.34" || latencyText(230, 3) != "2.40"
-            || !latencyText(-1, 3).isEmpty())
+        if (view.rows.front().samples != std::array<int, rates.size()> { 441, 882 }
+            || latencyText(view.rows.front().samples[1], 1) != "10.00"
+            || latencyText(175, 1) != "1.98" || latencyText(176, 1) != "2.00"
+            || !latencyText(-1, 1).isEmpty())
             return false;
 
         header.fields[0].setText("Tape", false);
@@ -1132,23 +1133,21 @@ public:
                 && view.visibleRows.size() == 3 && view.visibleRows.back().name == "Tape C";
         };
         if (!(pick(1) && view.visibleRows.front().name == "Tape A"
-              && pick(2) && view.visibleRows.front().name == "Tape B"
-              && pick(3) && view.visibleRows.front().name == "Tape A"
-              && pick(4) && view.visibleRows.front().name == "Tape B"))
+              && pick(2) && view.visibleRows.front().name == "Tape B"))
             return false;
         view.sortOrderChanged(latencyColumn, false);
         if (view.visibleRows.front().name != "Tape A" || header.fields[0].getText() != "Tape")
             return false;
-        view.rows = { { "Tape Y", "Example", "Delay", {}, { 0, 0, 0, 120 } },
-                      { "Tape Z", "Example", "Delay", {}, { 0, 0, 0, 121 } } };
+        view.rows = { { "Tape Y", "Example", "Delay", {}, { 0, 110 } },
+                      { "Tape Z", "Example", "Delay", {}, { 0, 111 } } };
         view.refresh();
-        if (latencyText(120, 3) != "1.25" || latencyText(121, 3) != "1.26"
-            || latencyText(119, 3) != "1.24" || view.visibleRows.front().name != "Tape Z")
+        if (latencyText(110, 1) != "1.25" || latencyText(111, 1) != "1.26"
+            || latencyText(109, 1) != "1.24" || view.visibleRows.front().name != "Tape Z")
             return false;
-        view.rows[0].samples[3] = 116;
-        view.rows[1].samples[3] = 116;
+        view.rows[0].samples[1] = 107;
+        view.rows[1].samples[1] = 107;
         view.sortOrderChanged(latencyColumn, true);
-        return latencyText(116, 3) == "1.21" && view.visibleRows.front().name == "Tape Z";
+        return latencyText(107, 1) == "1.21" && view.visibleRows.front().name == "Tape Z";
     }
 
     static bool checkScanProgress()
@@ -1190,13 +1189,13 @@ public:
         shell.setAttribute("phase", "measuring");
         shell.createNewChildElement("plugin")->setAttribute("name", "Effect A");
         shell.createNewChildElement("plugin")->setAttribute("name", "Effect B");
-        shell.setAttribute("next", 2);
+        shell.setAttribute("next", 1);
         if (scanProgressDetail(shell) != utf8("Плагин: Effect A · 88,2 кГц"))
             return false;
-        shell.setAttribute("next", 5);
+        shell.setAttribute("next", 3);
         view.workerDetail = scanProgressDetail(shell);
         view.refreshProgressWindow();
-        if (view.scanProgress->panel->getDetailText() != utf8("Плагин: Effect B · 48 кГц"))
+        if (view.scanProgress->panel->getDetailText() != utf8("Плагин: Effect B · 88,2 кГц"))
             return false;
         view.workerShellProgress = shellPluginProgress(shell);
         view.refreshProgressWindow();
@@ -1204,7 +1203,7 @@ public:
             || view.scanProgress->panel->progress() != 0.25)
             return false;
         view.workerShellProgress = {};
-        shell.setAttribute("next", 8);
+        shell.setAttribute("next", 4);
         if (scanProgressDetail(shell) != utf8("Сохранение результатов…"))
             return false;
 
@@ -1609,6 +1608,7 @@ private:
         if (isWaveShell())
             if (const auto xml = juce::parseXML(result); xml != nullptr
                 && xml->getStringAttribute("sourceSignature") == signature
+                && xml->getStringAttribute("ratePlan") == ratePlan
                 && xml->getStringAttribute("sourcePath") == path)
             {
                 workerDetail = scanProgressDetail(*xml);
@@ -2049,13 +2049,11 @@ bool checkScanRecovery()
     } scratch;
     juce::XmlElement interrupted("scan");
     interrupted.setAttribute("phase", "measuring");
-    interrupted.setAttribute("next", 3);
+    interrupted.setAttribute("next", 1);
     interrupted.setAttribute("active", true);
     auto* row = interrupted.createNewChildElement("plugin");
     row->setAttribute("name", "Test shell member");
     row->setAttribute("hz44100", 441);
-    row->setAttribute("hz48000", 480);
-    row->setAttribute("hz88200", 882);
     if (!writeCheckpoint(scratch.result, interrupted))
         return false;
 
@@ -2072,12 +2070,11 @@ bool checkScanRecovery()
     }
     const auto recovered = juce::parseXML(scratch.result);
     if (child.getExitCode() != 0 || recovered == nullptr || recovered->getStringAttribute("phase") != "done"
-        || recovered->getIntAttribute("interrupted") != 1 || recovered->getIntAttribute("next") != 4)
+        || recovered->getIntAttribute("interrupted") != 1 || recovered->getIntAttribute("next") != 2)
         return false;
     const auto* plugin = recovered->getChildElement(0);
     return plugin != nullptr && plugin->getIntAttribute("hz44100") == 441
-        && plugin->getIntAttribute("hz48000") == 480 && plugin->getIntAttribute("hz88200") == 882
-        && !plugin->hasAttribute("hz96000") && plugin->getStringAttribute("diagnostic").isNotEmpty();
+        && !plugin->hasAttribute("hz88200") && plugin->getStringAttribute("diagnostic").isNotEmpty();
 }
 
 bool checkWavesInstalled()
@@ -2203,12 +2200,12 @@ public:
         {
             const juce::File directory(args[1]);
             const std::vector<Row> example {
-                { "Test & XML", "Example", cleanCategory("Fx|Delay"), {}, { 441, 960, 882, 384 } },
-                { "Rounds down", "Example", "Delay", {}, { 0, 0, 0, 225 } },
-                { "Rounds up", "Example", "Delay", {}, { 0, 0, 0, 230 } },
-                { "Missing", "Example", "Delay", {}, { -1, -1, -1, -1 } }
+                { "Test & XML", "Example", cleanCategory("Fx|Delay"), {}, { 441, 353 } },
+                { "Rounds down", "Example", "Delay", {}, { 0, 175 } },
+                { "Rounds up", "Example", "Delay", {}, { 0, 176 } },
+                { "Missing", "Example", "Delay", {}, { -1, -1 } }
             };
-            const bool saved = saveResults(directory.getChildFile("results.xlsx"), example, 3);
+            const bool saved = saveResults(directory.getChildFile("results.xlsx"), example, 1);
             setApplicationReturnValue(saved ? 0 : 1);
             quit();
             return;
