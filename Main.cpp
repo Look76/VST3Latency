@@ -25,9 +25,17 @@ juce::String rateLabel(size_t index)
     return number + utf8(" кГц");
 }
 
-double latencyMilliseconds(int samples, size_t rate)
+juce::int64 latencyHundredths(int samples, size_t rate)
 {
-    return 1000.0 * samples / rates[rate];
+    return samples < 0 ? -1 : (static_cast<juce::int64>(samples) * 100000 + rates[rate] / 2) / rates[rate];
+}
+
+juce::String latencyText(int samples, size_t rate)
+{
+    const auto value = latencyHundredths(samples, rate);
+    if (value < 0)
+        return {};
+    return juce::String(value / 100) + "." + juce::String(value % 100).paddedLeft('0', 2);
 }
 constexpr int blockSize = 512;
 constexpr auto workerFlag = "--scan-bundle";
@@ -917,7 +925,9 @@ public:
         addExample("Reverb", { 0, 0, 0, 0 });
         view.appendRows(exampleScan, {});
         if (view.rows.front().samples != std::array<int, rates.size()> { 441, 960, 441, 1920 }
-            || latencyMilliseconds(view.rows.front().samples[2], 2) != 5.0)
+            || latencyText(view.rows.front().samples[2], 2) != "5.00"
+            || latencyText(225, 3) != "2.34" || latencyText(230, 3) != "2.40"
+            || !latencyText(-1, 3).isEmpty())
             return false;
 
         header.fields[0].setText("Tape", false);
@@ -935,7 +945,18 @@ public:
               && pick(4) && view.visibleRows.front().name == "Tape B"))
             return false;
         view.sortOrderChanged(latencyColumn, false);
-        return view.visibleRows.front().name == "Tape A" && header.fields[0].getText() == "Tape";
+        if (view.visibleRows.front().name != "Tape A" || header.fields[0].getText() != "Tape")
+            return false;
+        view.rows = { { "Tape Y", "Example", "Delay", {}, { 0, 0, 0, 120 } },
+                      { "Tape Z", "Example", "Delay", {}, { 0, 0, 0, 121 } } };
+        view.refresh();
+        if (latencyText(120, 3) != "1.25" || latencyText(121, 3) != "1.26"
+            || latencyText(119, 3) != "1.24" || view.visibleRows.front().name != "Tape Z")
+            return false;
+        view.rows[0].samples[3] = 116;
+        view.rows[1].samples[3] = 116;
+        view.sortOrderChanged(latencyColumn, true);
+        return latencyText(116, 3) == "1.21" && view.visibleRows.front().name == "Tape Z";
     }
 
     static bool checkScanProgress()
@@ -1165,7 +1186,7 @@ private:
         {
             const auto samples = item.samples[selectedRateIndex];
             value = samples < 0 ? utf8("—")
-                : juce::String(latencyMilliseconds(samples, selectedRateIndex), 3).replaceCharacter('.', ',');
+                : latencyText(samples, selectedRateIndex).replaceCharacter('.', ',');
         }
         graphics.setColour(juce::Colours::white);
         graphics.drawText(value, 8, 0, width - 16, height,
@@ -1227,7 +1248,8 @@ private:
                 order = left.category.compareNatural(right.category);
             else if (sortColumn == latencyColumn)
             {
-                const int a = left.samples[selectedRateIndex], b = right.samples[selectedRateIndex];
+                const auto a = latencyHundredths(left.samples[selectedRateIndex], selectedRateIndex);
+                const auto b = latencyHundredths(right.samples[selectedRateIndex], selectedRateIndex);
                 if ((a < 0) != (b < 0))
                     return b < 0;
                 order = (a > b) - (a < b);
@@ -1799,6 +1821,8 @@ public:
             const juce::File directory(args[1]);
             const std::vector<Row> example {
                 { "Test & XML", "Example", cleanCategory("Fx|Delay"), {}, { 441, 960, 882, 384 } },
+                { "Rounds down", "Example", "Delay", {}, { 0, 0, 0, 225 } },
+                { "Rounds up", "Example", "Delay", {}, { 0, 0, 0, 230 } },
                 { "Missing", "Example", "Delay", {}, { -1, -1, -1, -1 } }
             };
             const bool saved = saveResults(directory.getChildFile("results.xlsx"), example, 3);

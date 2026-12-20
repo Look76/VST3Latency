@@ -11,16 +11,23 @@ with zipfile.ZipFile(path) as book:
     for name in book.namelist():
         ET.fromstring(book.read(name))
     sheet = ET.fromstring(book.read("xl/worksheets/sheet1.xml"))
+    styles = ET.fromstring(book.read("xl/styles.xml"))
+    relationships = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    assert any(item.attrib["Type"].endswith("/styles") and item.attrib["Target"] == "styles.xml"
+               for item in relationships)
 
 ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 rows = sheet.findall(".//s:row", ns)
-assert [len(row) for row in rows] == [4, 4, 4]
+assert [len(row) for row in rows] == [4, 4, 4, 4, 4]
+formats = styles.find("s:cellXfs", ns)
+assert formats[1].attrib["numFmtId"] == "2"
 assert [cell.text for cell in rows[0].findall("s:c/s:is/s:t", ns)] == [
     "Плагин", "Производитель", "Категория", "Задержка, мс (96 кГц)",
 ]
 assert [cell.text for cell in rows[1].findall("s:c/s:is/s:t", ns)] == [
     "Test & XML", "Example", "Delay",
 ]
-value = rows[1].find("s:c/s:v", ns)
-assert value is not None and float(value.text) == 4.0
-assert rows[2].find("s:c/s:v", ns) is None
+for row, expected in zip(rows[1:4], ["4.00", "2.34", "2.40"]):
+    cell = row.findall("s:c", ns)[3]
+    assert cell.attrib["s"] == "1" and cell.find("s:v", ns).text == expected
+assert rows[4].find("s:c/s:v", ns) is None
