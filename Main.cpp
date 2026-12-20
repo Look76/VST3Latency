@@ -2,7 +2,9 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <vector>
@@ -137,6 +139,96 @@ juce::String bundleSignature(const juce::File& bundle)
     return juce::String::toHexString(metadata.joinIntoString("\n").hashCode64());
 }
 
+struct ScanPlan
+{
+    juce::StringArray paths;
+    std::map<juce::String, juce::String> signatures;
+};
+
+ScanPlan discoverPlugins()
+{
+    juce::VST3PluginFormat format;
+    ScanPlan plan;
+    plan.paths = format.searchPathsForPlugins(format.getDefaultLocationsToSearch(), true, false);
+    plan.paths.removeDuplicates(false);
+    for (const auto& path : plan.paths)
+        plan.signatures.emplace(path, bundleSignature(juce::File(path)));
+    return plan;
+}
+
+class ScanProgressPanel final : public juce::Component
+{
+public:
+    explicit ScanProgressPanel(std::function<void()> hide)
+    {
+        title.setFont(juce::Font(juce::FontOptions().withHeight(17.0f).withStyle("Bold")));
+        title.setColour(juce::Label::textColourId, juce::Colours::white);
+        file.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        bar.setPercentageDisplay(true);
+        bar.setColour(juce::ProgressBar::backgroundColourId, juce::Colour(0xff303949));
+        bar.setColour(juce::ProgressBar::foregroundColourId, juce::Colour(0xff4c83bc));
+        for (auto* component : { static_cast<juce::Component*>(&title),
+                                 static_cast<juce::Component*>(&file),
+                                 static_cast<juce::Component*>(&bar),
+                                 static_cast<juce::Component*>(&hideButton) })
+            addAndMakeVisible(component);
+        hideButton.setTooltip(utf8("Сканирование продолжится после закрытия окна"));
+        hideButton.onClick = std::move(hide);
+    }
+
+    void update(bool discovering, int completed, int total, const juce::String& current)
+    {
+        fraction = discovering ? -1.0 : total > 0 ? juce::jlimit(0.0, 1.0, completed / static_cast<double>(total)) : 1.0;
+        title.setText(discovering ? utf8("Поиск установленных VST3…")
+                                 : utf8("Проверено пакетов: ") + juce::String(completed)
+                                       + utf8(" из ") + juce::String(total),
+                      juce::dontSendNotification);
+        file.setText(current, juce::dontSendNotification);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(16);
+        title.setBounds(area.removeFromTop(25));
+        file.setBounds(area.removeFromTop(23));
+        bar.setBounds(area.removeFromTop(23));
+        area.removeFromTop(9);
+        hideButton.setBounds(area.removeFromTop(28).removeFromRight(110));
+    }
+
+    double progress() const { return fraction; }
+    void pressHideForTest() { hideButton.onClick(); }
+
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff171b22)); }
+
+private:
+    juce::Label title, file;
+    double fraction = -1.0;
+    juce::ProgressBar bar { fraction };
+    juce::TextButton hideButton { utf8("Скрыть") };
+};
+
+class ScanProgressWindow final : public juce::DocumentWindow
+{
+public:
+    explicit ScanProgressWindow(bool useDesktop)
+        : DocumentWindow(utf8("Сканирование VST3"), juce::Colour(0xff171b22),
+                         juce::DocumentWindow::closeButton, useDesktop)
+    {
+        setUsingNativeTitleBar(useDesktop);
+        setResizable(false, false);
+        panel = new ScanProgressPanel([this] { closeButtonPressed(); });
+        setContentOwned(panel, false);
+        if (useDesktop)
+            centreWithSize(440, 176);
+        else
+            setSize(440, 176);
+    }
+
+    void closeButtonPressed() override { setVisible(false); }
+    ScanProgressPanel* panel = nullptr;
+};
+
 class FilterEditor final : public juce::TextEditor
 {
 public:
@@ -239,7 +331,8 @@ class Results final : public juce::Component,
                       private juce::Timer
 {
 public:
-    Results()
+    explicit Results(bool startScan = true, bool useProgressDesktop = true)
+        : showProgressOnDesktop(useProgressDesktop)
     {
         setColour(juce::ResizableWindow::backgroundColourId, juce::Colour(0xff171b22));
         table.setModel(this);
@@ -315,17 +408,20 @@ public:
         details.setColour(juce::Label::textColourId, juce::Colours::white);
         addAndMakeVisible(refreshButton);
         refreshButton.onClick = [this] { beginScan(); };
+        addChildComponent(progressButton);
+        progressButton.onClick = [this] { openScanProgress(); };
         addAndMakeVisible(status);
         addAndMakeVisible(details);
         addAndMakeVisible(saveExcel);
         saveExcel.setEnabled(false);
         saveExcel.onClick = [this] { exportResults(); };
-        beginScan();
+        if (startScan)
+            beginScan();
     }
 
     static bool checkFilterLayout()
     {
-        Results view;
+        Results view(false, false);
         view.setSize(860, 560);
         auto& header = *view.filterHeader;
         const auto aligned = [&]
@@ -440,9 +536,56 @@ public:
         return view.visibleRows.front().name == "Tape A" && header.fields[0].getText() == "Tape";
     }
 
+    static bool checkScanProgress()
+    {
+        Results view(false, false);
+        view.setSize(870, 560);
+        view.setScanRunning(true);
+        view.scanPending = true;
+        view.progressButton.onClick();
+        if (view.scanProgress == nullptr || !view.scanProgress->isVisible()
+            || view.scanProgress->panel->progress() >= 0.0 || view.refreshButton.isEnabled())
+            return false;
+
+        view.scanPending = false;
+        const auto temporary = juce::File::getSpecialLocation(juce::File::tempDirectory);
+        view.paths.add(temporary.getNonexistentChildFile("latency-test-missing-a", ".vst3").getFullPathName());
+        view.paths.add(temporary.getNonexistentChildFile("latency-test-missing-b", ".vst3").getFullPathName());
+        view.startTimer(50);
+        view.timerCallback();
+        if (view.worker == nullptr || view.scanProgress->panel->progress() != 0.0)
+            return false;
+
+        auto* const firstWorker = view.worker.get();
+        view.scanProgress->panel->pressHideForTest();
+        if (view.scanProgress->isVisible() || view.worker.get() != firstWorker || !view.isTimerRunning())
+            return false;
+        view.progressButton.onClick();
+        if (!view.scanProgress->isVisible())
+            return false;
+        view.scanProgress->closeButtonPressed();
+        if (view.scanProgress->isVisible() || view.worker.get() != firstWorker || !view.isTimerRunning())
+            return false;
+
+        bool sawHalf = false;
+        const auto limit = juce::Time::getMillisecondCounterHiRes() + 15000.0;
+        while (view.isTimerRunning() && juce::Time::getMillisecondCounterHiRes() < limit)
+        {
+            juce::Thread::sleep(10);
+            view.timerCallback();
+            sawHalf = sawHalf || view.scanProgress->panel->progress() == 0.5;
+            if (view.scanProgress->isVisible())
+                return false;
+        }
+        return sawHalf && !view.isTimerRunning() && view.refreshButton.isEnabled()
+            && !view.progressButton.isVisible() && view.rows.size() == 2
+            && view.scanProgress->panel->progress() == 1.0;
+    }
+
     ~Results() override
     {
         stopTimer();
+        scanProgress.reset();
         filterHeader->onLayout = nullptr;
         filterHeader->ratePicker.onChange = nullptr;
         resetButton.onClick = nullptr;
@@ -468,6 +611,8 @@ public:
         auto area = getLocalBounds().reduced(16);
         auto toolbar = area.removeFromTop(32);
         refreshButton.setBounds(toolbar.removeFromLeft(102).reduced(3));
+        if (progressButton.isVisible())
+            progressButton.setBounds(toolbar.removeFromLeft(145).reduced(3));
         saveExcel.setBounds(toolbar.removeFromRight(142).reduced(3));
         resetButton.setBounds(toolbar.removeFromRight(150).reduced(3));
         status.setBounds(toolbar);
@@ -802,12 +947,58 @@ private:
         rows.push_back(std::move(row));
     }
 
+    void setScanRunning(bool running)
+    {
+        refreshButton.setEnabled(!running);
+        progressButton.setVisible(running);
+        if (running)
+            saveExcel.setEnabled(false);
+        resized();
+    }
+
+    void refreshProgressWindow()
+    {
+        if (scanProgress == nullptr)
+            return;
+        const int completed = next - (worker != nullptr ? 1 : 0);
+        const auto current = worker != nullptr && next > 0
+            ? juce::File(paths[next - 1]).getFileName() : juce::String{};
+        scanProgress->panel->update(scanPending, completed, paths.size(), current);
+    }
+
+    void openScanProgress()
+    {
+        if (refreshButton.isEnabled())
+            return;
+        autoShowProgress = false;
+        if (scanProgress == nullptr)
+            scanProgress = std::make_unique<ScanProgressWindow>(showProgressOnDesktop);
+        refreshProgressWindow();
+        scanProgress->setVisible(true);
+        if (showProgressOnDesktop)
+            scanProgress->toFront(true);
+    }
+
+    void finishScan()
+    {
+        refreshProgressWindow();
+        if (scanProgress != nullptr)
+            scanProgress->setVisible(false);
+        autoShowProgress = false;
+        setScanRunning(false);
+        stopTimer();
+    }
+
     void beginScan()
     {
-        refreshButton.setEnabled(false);
-        saveExcel.setEnabled(false);
+        if (!refreshButton.isEnabled())
+            return;
+        setScanRunning(true);
         status.setText(utf8("Проверка установленных VST3…"), juce::dontSendNotification);
         scanPending = true;
+        autoShowProgress = true;
+        autoShowAt = juce::Time::getMillisecondCounterHiRes() + 300.0;
+        discovery = std::async(std::launch::async, discoverPlugins);
         startTimer(50);
     }
 
@@ -815,19 +1006,36 @@ private:
     {
         if (scanPending)
         {
-            juce::VST3PluginFormat format;
-            auto installed = format.searchPathsForPlugins(format.getDefaultLocationsToSearch(), true, false);
-            installed.removeDuplicates(false);
-            std::map<juce::String, juce::String> current;
-            for (const auto& path : installed)
-                current.emplace(path, bundleSignature(juce::File(path)));
-            paths = std::move(installed);
-            signatures = std::move(current);
+            if (discovery.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            {
+                if (autoShowProgress && juce::Time::getMillisecondCounterHiRes() >= autoShowAt)
+                    openScanProgress();
+                return;
+            }
+
+            try
+            {
+                auto plan = discovery.get();
+                paths = std::move(plan.paths);
+                signatures = std::move(plan.signatures);
+            }
+            catch (...)
+            {
+                scanPending = false;
+                paths.clear();
+                next = 0;
+                status.setText(utf8("Не удалось проверить папки VST3."), juce::dontSendNotification);
+                finishScan();
+                saveExcel.setEnabled(!visibleRows.empty());
+                return;
+            }
             next = 0;
             rows.clear();
             loadCache();
             refresh();
             scanPending = false;
+            if (!paths.isEmpty() && autoShowProgress)
+                openScanProgress();
         }
         if (worker != nullptr)
         {
@@ -847,8 +1055,7 @@ private:
         if (next >= paths.size())
         {
             updateScanSummary();
-            stopTimer();
-            refreshButton.setEnabled(true);
+            finishScan();
             return;
         }
 
@@ -870,11 +1077,13 @@ private:
             refresh();
         }
         deadline = juce::Time::getMillisecondCounterHiRes() + 60000.0;
+        refreshProgressWindow();
     }
 
     juce::TableListBox table;
     juce::Label status, details;
     juce::TextButton refreshButton { utf8("Обновить") };
+    juce::TextButton progressButton { utf8("Ход сканирования") };
     juce::TextButton resetButton { utf8("Сбросить фильтры") };
     juce::TextButton saveExcel { utf8("Экспорт в Excel") };
     size_t selectedRateIndex = 0;
@@ -895,6 +1104,11 @@ private:
     double deadline = 0;
     int next = 0, sortColumn = 1;
     bool sortAscending = true, scanPending = false;
+    const bool showProgressOnDesktop;
+    bool autoShowProgress = false;
+    double autoShowAt = 0.0;
+    std::unique_ptr<ScanProgressWindow> scanProgress;
+    std::future<ScanPlan> discovery;
     std::unique_ptr<juce::FileChooser> chooser;
 };
 
@@ -918,7 +1132,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.2.0"; }
+    const juce::String getApplicationVersion() override { return "1.3.0"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -928,6 +1142,12 @@ public:
         if (args.size() == 3 && args[0] == workerFlag)
         {
             setApplicationReturnValue(scanBundle(args[1], juce::File(args[2])));
+            quit();
+            return;
+        }
+        if (args.size() == 1 && args[0] == "--check-scan-progress")
+        {
+            setApplicationReturnValue(Results::checkScanProgress() ? 0 : 1);
             quit();
             return;
         }
