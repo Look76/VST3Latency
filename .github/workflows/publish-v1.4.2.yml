@@ -1,0 +1,67 @@
+name: Publish VST3 Latency 1.4.2
+on:
+  push:
+    branches: [publish-v1.4.2]
+    paths: [.github/workflows/publish-v1.4.2.yml]
+concurrency:
+  group: release-v1.4.2
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'Look76/VST3Latency' && github.ref == 'refs/heads/publish-v1.4.2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: fbb6dc5c813bae53907be7b7d3edfecd304ddae1
+    steps:
+      - name: Fetch and verify the two tested build archives
+        run: |
+          set -euo pipefail
+          for record in '50665245847 17382306289 VST3Latency-Windows-x64' '50665245844 17382018388 VST3Latency-macOS'; do
+            read -r run artifact name <<< "$record"
+            gh api "repos/$GH_REPO/actions/runs/$run" | jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .conclusion == "success"'
+            gh api "repos/$GH_REPO/actions/artifacts/$artifact" | jq -e --arg name "$name" --arg sha "$SOURCE_SHA" '.name == $name and (.expired | not) and .workflow_run.head_sha == $sha'
+            gh run download "$run" -n "$name" -D "input/$name"
+          done
+          mkdir -p assets
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          import zipfile
+          win = Path('input/VST3Latency-Windows-x64/VST3 Latency.exe')
+          with win.open('rb') as exe:
+              assert exe.read(2) == b'MZ'
+          with zipfile.ZipFile('assets/VST3Latency-Windows-x64.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+              archive.write(win, win.name)
+          mac = Path('input/VST3Latency-macOS/VST3Latency-macOS.zip')
+          with zipfile.ZipFile(mac) as archive:
+              assert archive.testzip() is None
+              assert 'VST3 Latency.app/Contents/MacOS/VST3 Latency' in archive.namelist()
+          shutil.copyfile(mac, 'assets/VST3Latency-macOS.zip')
+          PY
+      - name: Upload both ZIP files and publish the release
+        run: |
+          set -euo pipefail
+          tag=v1.4.2
+          cat > notes.md <<'EOF'
+          - Если манифеста VST3 нет, сканер читает метаданные фабрики без создания экземпляров. Замер запускается отдельно для каждого найденного эффекта.
+          - Windows выбирает стандартный бинарник VST3 для своей архитектуры, если он есть в пакете. Журнал называет этап загрузки и перечисления.
+          - RX 11 Spectral Editor отмечается как ARA-компонент без замера задержки.
+          - Задержка округляется до двух знаков в таблице, при сортировке и в числовых ячейках Excel.
+          - Портативная сборка для Windows x64: распакуйте ZIP и запустите `VST3 Latency.exe`.
+          - В архиве для macOS 26 — универсальная сборка для Apple Silicon и Intel. Сборка не нотарифицирована Apple.
+          EOF
+          gh release create "$tag" assets/VST3Latency-Windows-x64.zip assets/VST3Latency-macOS.zip \
+            --target "$SOURCE_SHA" --title "VST3 Latency 1.4.2" --notes-file notes.md --draft
+          gh release view "$tag" --json isDraft,assets | jq -e '
+            .isDraft and
+            (([.assets[] | select(.size > 0) | .name] | sort) ==
+             ["VST3Latency-Windows-x64.zip", "VST3Latency-macOS.zip"])'
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,isDraft,tagName,assets | jq -e '
+            select((.isDraft | not) and .tagName == "v1.4.2" and (.assets | length) == 2) | .url'
