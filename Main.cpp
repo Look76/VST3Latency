@@ -47,6 +47,28 @@ struct Row
     std::array<int, rates.size()> samples {};
 };
 
+bool matchesFilters(const Row& row, const std::array<juce::String, 3>& queries)
+{
+    return (queries[0].isEmpty() || row.name.containsIgnoreCase(queries[0]))
+        && (queries[1].isEmpty() || row.vendor.containsIgnoreCase(queries[1]))
+        && (queries[2].isEmpty() || row.category.containsIgnoreCase(queries[2]));
+}
+
+juce::String rowCountText(int visible, int total)
+{
+    return utf8("Показано ") + juce::String(visible) + utf8(" из ") + juce::String(total);
+}
+
+juce::File pluginCacheFile()
+{
+   #if JUCE_WINDOWS
+    return juce::File::getSpecialLocation(juce::File::windowsLocalAppData)
+        .getChildFile("VST3 Latency").getChildFile("scan-cache.xml");
+   #else
+    return juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+        .getChildFile("Library/Application Support/VST3 Latency/scan-cache.xml");
+   #endif
+}
 }
 
 #include "Export.h"
@@ -249,23 +271,30 @@ private:
 
     void updateVisibleRows()
     {
-        const auto name = filters[0].getText().trim();
-        const auto vendor = filters[1].getText().trim();
-        const auto category = filters[2].getText().trim();
+        const std::array<juce::String, 3> queries {
+            filters[0].getText().trim(), filters[1].getText().trim(), filters[2].getText().trim()
+        };
         visibleRows.clear();
         std::copy_if(rows.begin(), rows.end(), std::back_inserter(visibleRows), [&](const Row& row)
         {
-            return (name.isEmpty() || row.name.containsIgnoreCase(name))
-                && (vendor.isEmpty() || row.vendor.containsIgnoreCase(vendor))
-                && (category.isEmpty() || row.category.containsIgnoreCase(category));
+            return matchesFilters(row, queries);
         });
         if (refreshButton.isEnabled())
-        {
-            saveText.setEnabled(!visibleRows.empty());
-            saveExcel.setEnabled(!visibleRows.empty());
-        }
+            updateScanSummary();
         table.updateContent();
         table.repaint();
+    }
+
+    void updateScanSummary()
+    {
+        auto summary = signatures.empty()
+                           ? utf8("В стандартных папках VST3 плагины не найдены.")
+                           : rowCountText(getNumRows(), static_cast<int>(rows.size()));
+        if (cacheWriteFailed)
+            summary += utf8(" · кэш не сохранён");
+        status.setText(summary, juce::dontSendNotification);
+        saveText.setEnabled(!visibleRows.empty());
+        saveExcel.setEnabled(!visibleRows.empty());
     }
 
     void appendRows(const juce::XmlElement& scan, const juce::String& path)
@@ -396,13 +425,7 @@ private:
         }
         if (next >= paths.size())
         {
-            status.setText(signatures.empty() ? utf8("В стандартных папках VST3 плагины не найдены.")
-                                          : utf8("Сканирование завершено · строк: ")
-                                                + juce::String(static_cast<int>(rows.size()))
-                                                + (cacheWriteFailed ? utf8(" · кэш не сохранён") : juce::String()),
-                           juce::dontSendNotification);
-            saveText.setEnabled(!visibleRows.empty());
-            saveExcel.setEnabled(!visibleRows.empty());
+            updateScanSummary();
             stopTimer();
             refreshButton.setEnabled(true);
             return;
@@ -438,8 +461,7 @@ private:
     juce::StringArray paths;
     std::map<juce::String, juce::String> signatures;
     juce::XmlElement cache { "vst3LatencyCache1" };
-    const juce::File cacheFile = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
-                                    .getChildFile("Library/Application Support/VST3 Latency/scan-cache.xml");
+    const juce::File cacheFile = pluginCacheFile();
     bool cacheWriteFailed = false;
     std::unique_ptr<juce::ChildProcess> worker;
     juce::File result;
@@ -469,7 +491,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.0.6"; }
+    const juce::String getApplicationVersion() override { return "1.0.7"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -479,6 +501,19 @@ public:
         if (args.size() == 3 && args[0] == workerFlag)
         {
             setApplicationReturnValue(scanBundle(args[1], juce::File(args[2])));
+            quit();
+            return;
+        }
+        if (args.size() == 1 && args[0] == "--check-filters")
+        {
+            const Row delay { "Tape Delay", "Example", "Fx|Delay", {}, { 441, 882 } };
+            const Row other { "Tape Delay", "Another", "Fx|Delay", {}, { 0, 0 } };
+            const std::array<juce::String, 3> queries { "tape", "EXAMPLE", "delay" };
+            const bool ok = matchesFilters(delay, queries) && !matchesFilters(other, queries)
+                            && matchesFilters(other, {}) && !matchesFilters(delay, { "missing", {}, {} })
+                            && rowCountText(1, 2) == utf8("Показано 1 из 2")
+                            && rowCountText(0, 2) == utf8("Показано 0 из 2");
+            setApplicationReturnValue(ok ? 0 : 1);
             quit();
             return;
         }
