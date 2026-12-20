@@ -6,67 +6,40 @@ juce::String xmlPart(juce::String body)
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + body;
 }
 
-bool saveResults(const juce::File& file, const std::vector<Row>& rows, bool excel)
+bool saveResults(const juce::File& file, const std::vector<Row>& rows, size_t rate)
 {
-    juce::StringArray headers { utf8("Плагин"), utf8("Производитель"), utf8("Категория") };
-    for (const auto rate : rates)
-    {
-        const auto frequency = juce::String(rate / 1000.0, 1).replaceCharacter('.', ',');
-        headers.add(frequency + utf8(" кГц, мс"));
-        headers.add(frequency + utf8(" кГц, сэмплы"));
-    }
+    if (rate >= rates.size())
+        return false;
 
-    juce::String text;
+    const juce::StringArray headers { utf8("Плагин"), utf8("Производитель"), utf8("Категория"),
+                                     utf8("Задержка, мс (") + rateLabel(rate) + ")" };
     juce::XmlElement worksheet("worksheet");
     worksheet.setAttribute("xmlns", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
     auto* sheet = worksheet.createNewChildElement("sheetData");
-    const auto append = [&](const juce::StringArray& values, bool numeric)
+    const auto appendText = [](juce::XmlElement& row, const juce::String& text)
     {
-        if (!excel)
-        {
-            juce::StringArray fields;
-            for (const auto& value : values)
-                fields.add(value.replaceCharacters("\t\r\n", "   "));
-            text += fields.joinIntoString("\t") + "\r\n";
-            return;
-        }
-
-        auto* row = sheet->createNewChildElement("row");
-        for (int index = 0; index < values.size(); ++index)
-        {
-            auto* cell = row->createNewChildElement("c");
-            if (numeric && index >= 3)
-            {
-                if (values[index].isNotEmpty())
-                    cell->createNewChildElement("v")->addTextElement(values[index]);
-            }
-            else
-            {
-                cell->setAttribute("t", "inlineStr");
-                auto* value = cell->createNewChildElement("is")->createNewChildElement("t");
-                value->setAttribute("xml:space", "preserve");
-                value->addTextElement(values[index]);
-            }
-        }
+        auto* cell = row.createNewChildElement("c");
+        cell->setAttribute("t", "inlineStr");
+        auto* value = cell->createNewChildElement("is")->createNewChildElement("t");
+        value->setAttribute("xml:space", "preserve");
+        value->addTextElement(text);
     };
 
-    append(headers, false);
-    for (const auto& row : rows)
-    {
-        juce::StringArray values { row.name, row.vendor, row.category };
-        for (size_t i = 0; i < rates.size(); ++i)
-        {
-            const int samples = row.samples[i];
-            auto milliseconds = samples < 0 ? juce::String()
-                                            : juce::String(1000.0 * samples / rates[i], 6);
-            values.add(excel ? milliseconds : milliseconds.replaceCharacter('.', ','));
-            values.add(samples < 0 ? juce::String() : juce::String(samples));
-        }
-        append(values, true);
-    }
+    auto* heading = sheet->createNewChildElement("row");
+    for (const auto& label : headers)
+        appendText(*heading, label);
 
-    if (!excel)
-        return file.replaceWithText(text);
+    for (const auto& result : rows)
+    {
+        auto* row = sheet->createNewChildElement("row");
+        appendText(*row, result.name);
+        appendText(*row, result.vendor);
+        appendText(*row, result.category);
+        auto* cell = row->createNewChildElement("c");
+        const int samples = result.samples[rate];
+        if (samples >= 0)
+            cell->createNewChildElement("v")->addTextElement(juce::String(latencyMilliseconds(samples, rate), 6));
+    }
 
     juce::ZipFile::Builder archive;
     const auto add = [&](const char* name, const juce::String& contents)

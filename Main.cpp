@@ -10,19 +10,21 @@
 namespace {
 juce::String utf8(const char* value) { return juce::String::fromUTF8(value); }
 
-constexpr std::array<int, 2> rates { 44100, 88200 };
-constexpr int firstLatencyColumn = 4;
-constexpr int resetColumn = firstLatencyColumn + static_cast<int>(rates.size());
-
-int latencyIndex(int column)
-{
-    const int index = column - firstLatencyColumn;
-    return index >= 0 && index < static_cast<int>(rates.size()) ? index : -1;
-}
+constexpr std::array<int, 4> rates { 44100, 48000, 88200, 96000 };
+constexpr int latencyColumn = 4;
+constexpr auto cacheTag = "vst3LatencyCache2";
 
 juce::String rateLabel(size_t index)
 {
-    return juce::String(rates[index] / 1000.0, 1).replaceCharacter('.', ',') + utf8(" кГц");
+    const int hz = rates[index];
+    const auto number = hz % 1000 == 0 ? juce::String(hz / 1000)
+                                      : juce::String(hz / 1000.0, 1).replaceCharacter('.', ',');
+    return number + utf8(" кГц");
+}
+
+double latencyMilliseconds(int samples, size_t rate)
+{
+    return 1000.0 * samples / rates[rate];
 }
 constexpr int blockSize = 512;
 constexpr auto workerFlag = "--scan-bundle";
@@ -158,24 +160,12 @@ public:
         addAndMakeVisible(filterRow);
         for (auto& field : fields)
             filterRow.addChildComponent(field);
-        filterRow.addAndMakeVisible(resetButton);
-        resetButton.setEnabled(false);
-        for (size_t rate = 0; rate < rates.size(); ++rate)
-        {
-            for (size_t direction = 0; direction < 2; ++direction)
-            {
-                auto& button = sortButtons[rate][direction];
-                const bool ascending = direction == 0;
-                const auto label = rateLabel(rate) + (ascending ? utf8(": по возрастанию")
-                                                                 : utf8(": по убыванию"));
-                button.setButtonText(ascending ? utf8("↑") : utf8("↓"));
-                button.setTitle(label);
-                button.setTooltip(label);
-                button.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff285680));
-                button.setClickingTogglesState(false);
-                filterRow.addChildComponent(button);
-            }
-        }
+        ratePicker.setTitle(utf8("Частота дискретизации"));
+        ratePicker.setTooltip(utf8("Частота для таблицы, сортировки и экспорта"));
+        for (size_t i = 0; i < rates.size(); ++i)
+            ratePicker.addItem(rateLabel(i), static_cast<int>(i) + 1);
+        ratePicker.setSelectedId(1, juce::dontSendNotification);
+        filterRow.addChildComponent(ratePicker);
     }
 
     ~FilterHeader() override
@@ -196,36 +186,15 @@ public:
             fields[i].setBounds(area);
         }
 
-        const auto resetArea = filterCell(resetColumn);
-        resetButton.setVisible(!resetArea.isEmpty());
-        resetButton.setBounds(resetArea);
-        for (size_t i = 0; i < rates.size(); ++i)
-        {
-            auto area = filterCell(firstLatencyColumn + static_cast<int>(i));
-            const bool visible = !area.isEmpty();
-            sortButtons[i][0].setVisible(visible);
-            sortButtons[i][1].setVisible(visible);
-            auto left = area.removeFromLeft(area.getWidth() / 2);
-            sortButtons[i][0].setBounds(left.withTrimmedRight(2));
-            sortButtons[i][1].setBounds(area.withTrimmedLeft(2));
-        }
+        const auto rateArea = filterCell(latencyColumn);
+        ratePicker.setVisible(!rateArea.isEmpty());
+        ratePicker.setBounds(rateArea);
         if (onLayout)
             onLayout();
     }
 
-    void selectLatencyDirection(int column, bool ascending)
-    {
-        for (size_t i = 0; i < rates.size(); ++i)
-        {
-            const bool current = latencyIndex(column) == static_cast<int>(i);
-            sortButtons[i][0].setToggleState(current && ascending, juce::dontSendNotification);
-            sortButtons[i][1].setToggleState(current && !ascending, juce::dontSendNotification);
-        }
-    }
-
     std::array<FilterEditor, 3> fields;
-    juce::TextButton resetButton { utf8("Сбросить фильтры") };
-    std::array<std::array<juce::TextButton, 2>, rates.size()> sortButtons;
+    juce::ComboBox ratePicker;
     std::function<void()> onLayout;
 
 private:
@@ -283,19 +252,16 @@ public:
         header.addColumn(utf8("Плагин"), 1, 208, 123);
         header.addColumn(utf8("Производитель"), 2, 150, 110);
         header.addColumn(utf8("Категория"), 3, 144, 96);
-        header.addColumn({}, resetColumn, 146, 146, 146, juce::TableHeaderComponent::visible);
-        for (size_t i = 0; i < rates.size(); ++i)
+        header.addColumn(utf8("Задержка, мс"), latencyColumn, 160, 115);
+        header.ratePicker.onChange = [this]
         {
-            const int column = firstLatencyColumn + static_cast<int>(i);
-            header.addColumn(rateLabel(i), column, 120, 94);
-            for (size_t direction = 0; direction < 2; ++direction)
-                header.sortButtons[i][direction].onClick = [this, column, direction]
-                {
-                    const bool ascending = direction == 0;
-                    filterHeader->setSortColumnId(column, ascending);
-                    sortOrderChanged(column, ascending);
-                };
-        }
+            const int rate = filterHeader->ratePicker.getSelectedId() - 1;
+            if (rate >= 0 && rate < static_cast<int>(rates.size()) && selectedRateIndex != static_cast<size_t>(rate))
+            {
+                selectedRateIndex = static_cast<size_t>(rate);
+                refresh();
+            }
+        };
         header.setStretchToFitActive(true);
         header.setSortColumnId(1, true);
         const std::array<juce::String, 3> filterLabels {
@@ -339,9 +305,11 @@ public:
             suggestionBox.addChildComponent(button);
         }
         header.onLayout = [this] { positionSuggestions(); };
-        header.resetButton.onClick = [this] { resetFilters(); };
+        addAndMakeVisible(resetButton);
+        resetButton.setEnabled(false);
+        resetButton.onClick = [this] { resetFilters(); };
         status.setJustificationType(juce::Justification::centredLeft);
-        details.setText(utf8("В ячейках указаны миллисекунды и сэмплы. «—» означает, что задержку получить не удалось."),
+        details.setText(utf8("«—» означает, что для выбранной частоты задержку получить не удалось."),
                         juce::dontSendNotification);
         status.setColour(juce::Label::textColourId, juce::Colours::white);
         details.setColour(juce::Label::textColourId, juce::Colours::white);
@@ -349,12 +317,9 @@ public:
         refreshButton.onClick = [this] { beginScan(); };
         addAndMakeVisible(status);
         addAndMakeVisible(details);
-        addAndMakeVisible(saveText);
         addAndMakeVisible(saveExcel);
-        saveText.setEnabled(false);
         saveExcel.setEnabled(false);
-        saveText.onClick = [this] { exportResults(false); };
-        saveExcel.onClick = [this] { exportResults(true); };
+        saveExcel.onClick = [this] { exportResults(); };
         beginScan();
     }
 
@@ -378,24 +343,25 @@ public:
                     || position.getY() != header.getY() + FilterHeader::titleHeight + 3)
                     return false;
             }
-            for (size_t i = 0; i < rates.size(); ++i)
-            {
-                const int index = header.getIndexOfColumnId(firstLatencyColumn + static_cast<int>(i), true);
-                if (index < 0)
-                    return false;
-                const auto column = header.getColumnPosition(index);
-                const auto& up = header.sortButtons[i][0];
-                const auto& down = header.sortButtons[i][1];
-                if (!up.isVisible() || !down.isVisible() || up.getX() < column.getX()
-                    || up.getRight() >= down.getX() || down.getRight() > column.getRight()
-                    || up.getY() != header.fields[0].getY() || down.getY() != up.getY())
-                    return false;
-            }
-            return view.table.getHeaderHeight() == FilterHeader::titleHeight + FilterHeader::filterHeight;
+            const int index = header.getIndexOfColumnId(latencyColumn, true);
+            if (index < 0 || !header.ratePicker.isVisible())
+                return false;
+            const auto column = header.getColumnPosition(index);
+            return header.getNumColumns(true) == 4 && header.getColumnName(latencyColumn) == utf8("Задержка, мс")
+                && header.ratePicker.getX() == column.getX() + 3
+                && header.ratePicker.getWidth() == column.getWidth() - 6
+                && header.ratePicker.getY() == header.fields[0].getY()
+                && view.table.getHeaderHeight() == FilterHeader::titleHeight + FilterHeader::filterHeight;
         };
-        if (!aligned() || !header.resetButton.isVisible() || header.resetButton.isEnabled()
-            || header.resetButton.getX() <= header.fields[2].getRight()
-            || header.resetButton.getY() != header.fields[2].getY())
+        if (!aligned() || !view.resetButton.isVisible() || view.resetButton.isEnabled()
+            || view.resetButton.getRight() >= view.saveExcel.getX()
+            || view.resetButton.getY() != view.saveExcel.getY()
+            || view.saveExcel.getButtonText() != utf8("Экспорт в Excel")
+            || header.ratePicker.getNumItems() != 4 || header.ratePicker.getSelectedId() != 1
+            || header.ratePicker.getItemText(0) != utf8("44,1 кГц")
+            || header.ratePicker.getItemText(1) != utf8("48 кГц")
+            || header.ratePicker.getItemText(2) != utf8("88,2 кГц")
+            || header.ratePicker.getItemText(3) != utf8("96 кГц"))
             return false;
         header.moveColumn(3, 0);
         header.setColumnWidth(2, 185);
@@ -426,42 +392,60 @@ public:
         header.fields[0].setText("tube", false);
         view.updateVisibleRows();
         view.showSuggestions(2);
-        if (view.visibleRows.size() != 1 || !header.resetButton.isEnabled() || !view.suggestionBox.isVisible())
+        if (view.visibleRows.size() != 1 || !view.resetButton.isEnabled() || !view.suggestionBox.isVisible())
             return false;
-        header.resetButton.onClick();
+        view.resetButton.onClick();
         if (!std::all_of(header.fields.begin(), header.fields.end(),
                          [](const auto& field) { return field.getText().isEmpty(); })
-            || view.chosenFilters[1] || view.suggestionBox.isVisible() || header.resetButton.isEnabled()
+            || view.chosenFilters[1] || view.suggestionBox.isVisible() || view.resetButton.isEnabled()
             || view.visibleRows.size() != 2 || view.sortColumn != 2 || view.sortAscending
             || view.visibleRows.front().vendor != "Example Audio")
             return false;
 
-        view.rows = { { "Tape A", "Example", "Delay", {}, { 2, 40 } },
-                      { "Tape B", "Example", "Delay", {}, { 10, 4 } },
-                      { "Tape C", "Example", "Delay", {}, { -1, -1 } },
-                      { "Reverb", "Another", "Reverb", {}, { 0, 0 } } };
-        header.fields[0].setText("Tape", false);
-        const auto checkSort = [&](size_t rate, size_t direction, const char* first)
+        view.rows.clear();
+        juce::XmlElement exampleScan("scan");
+        const auto addExample = [&](const char* name, const std::array<int, rates.size()>& samples)
         {
-            auto& button = header.sortButtons[rate][direction];
-            button.onClick();
-            return button.getToggleState() && view.visibleRows.size() == 3
-                && view.visibleRows.front().name == first && view.visibleRows.back().name == "Tape C"
-                && header.getSortColumnId() == firstLatencyColumn + static_cast<int>(rate)
-                && header.isSortedForwards() == (direction == 0);
+            auto* plugin = exampleScan.createNewChildElement("plugin");
+            plugin->setAttribute("name", name);
+            plugin->setAttribute("category", "Fx|Delay");
+            for (size_t i = 0; i < rates.size(); ++i)
+                if (samples[i] >= 0)
+                    plugin->setAttribute("hz" + juce::String(rates[i]), samples[i]);
         };
-        return checkSort(0, 0, "Tape A") && checkSort(0, 1, "Tape B")
-            && checkSort(1, 0, "Tape B") && checkSort(1, 1, "Tape A");
+        addExample("Tape A", { 441, 960, 441, 1920 });
+        addExample("Tape B", { 882, 480, 882, 960 });
+        addExample("Tape C", { -1, -1, -1, -1 });
+        addExample("Reverb", { 0, 0, 0, 0 });
+        view.appendRows(exampleScan, {});
+        if (view.rows.front().samples != std::array<int, rates.size()> { 441, 960, 441, 1920 }
+            || latencyMilliseconds(view.rows.front().samples[2], 2) != 5.0)
+            return false;
+
+        header.fields[0].setText("Tape", false);
+        view.sortOrderChanged(latencyColumn, true);
+        const auto pick = [&](int id)
+        {
+            header.ratePicker.setSelectedId(id, juce::dontSendNotification);
+            header.ratePicker.onChange();
+            return view.selectedRateIndex == static_cast<size_t>(id - 1)
+                && view.visibleRows.size() == 3 && view.visibleRows.back().name == "Tape C";
+        };
+        if (!(pick(1) && view.visibleRows.front().name == "Tape A"
+              && pick(2) && view.visibleRows.front().name == "Tape B"
+              && pick(3) && view.visibleRows.front().name == "Tape A"
+              && pick(4) && view.visibleRows.front().name == "Tape B"))
+            return false;
+        view.sortOrderChanged(latencyColumn, false);
+        return view.visibleRows.front().name == "Tape A" && header.fields[0].getText() == "Tape";
     }
 
     ~Results() override
     {
         stopTimer();
         filterHeader->onLayout = nullptr;
-        filterHeader->resetButton.onClick = nullptr;
-        for (auto& pair : filterHeader->sortButtons)
-            for (auto& button : pair)
-                button.onClick = nullptr;
+        filterHeader->ratePicker.onChange = nullptr;
+        resetButton.onClick = nullptr;
         for (auto& field : filterHeader->fields)
         {
             field.onTextChange = nullptr;
@@ -484,8 +468,8 @@ public:
         auto area = getLocalBounds().reduced(16);
         auto toolbar = area.removeFromTop(32);
         refreshButton.setBounds(toolbar.removeFromLeft(102).reduced(3));
-        saveExcel.setBounds(toolbar.removeFromRight(108).reduced(3));
-        saveText.setBounds(toolbar.removeFromRight(108).reduced(3));
+        saveExcel.setBounds(toolbar.removeFromRight(142).reduced(3));
+        resetButton.setBounds(toolbar.removeFromRight(150).reduced(3));
         status.setBounds(toolbar);
         details.setBounds(area.removeFromBottom(30));
         table.setBounds(area);
@@ -623,21 +607,18 @@ private:
     void paintCell(juce::Graphics& graphics, int row, int column,
                    int width, int height, bool) override
     {
-        if (!juce::isPositiveAndBelow(row, getNumRows()) || column == resetColumn)
+        if (!juce::isPositiveAndBelow(row, getNumRows()))
             return;
 
         const auto& item = visibleRows[static_cast<size_t>(row)];
         juce::String value;
         if (column >= 1 && column <= 3)
             value = column == 1 ? item.name : column == 2 ? item.vendor : item.category;
-        else if (const int rate = latencyIndex(column); rate >= 0)
+        else if (column == latencyColumn)
         {
-            const auto index = static_cast<size_t>(rate);
-            const auto samples = item.samples[index];
+            const auto samples = item.samples[selectedRateIndex];
             value = samples < 0 ? utf8("—")
-                                : juce::String(1000.0 * samples / rates[index], 3)
-                                      .replaceCharacter('.', ',')
-                                      + utf8(" мс (") + juce::String(samples) + ")";
+                : juce::String(latencyMilliseconds(samples, selectedRateIndex), 3).replaceCharacter('.', ',');
         }
         graphics.setColour(juce::Colours::white);
         graphics.drawText(value, 8, 0, width - 16, height,
@@ -645,17 +626,16 @@ private:
                                       : juce::Justification::centredRight, true);
     }
 
-    juce::String getCellTooltip(int row, int column) override
+    juce::String getCellTooltip(int row, int) override
     {
-        return column != resetColumn && juce::isPositiveAndBelow(row, getNumRows())
+        return juce::isPositiveAndBelow(row, getNumRows())
                    ? visibleRows[static_cast<size_t>(row)].path : juce::String();
     }
 
     void sortOrderChanged(int column, bool ascending) override
     {
-        if ((column < 1 || column > 3) && latencyIndex(column) < 0)
+        if (column < 1 || column > latencyColumn)
             return;
-        filterHeader->selectLatencyDirection(column, ascending);
         if (sortColumn == column && sortAscending == ascending)
             return;
         sortColumn = column;
@@ -663,23 +643,21 @@ private:
         refresh();
     }
 
-    void exportResults(bool excel)
+    void exportResults()
     {
         if (chooser != nullptr)
             return;
 
-        const auto extension = excel ? ".xlsx" : ".txt";
         const auto suggested = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-                                   .getChildFile(juce::String("VST3 Latency") + extension);
-        chooser = std::make_unique<juce::FileChooser>(utf8("Сохранить результаты"), suggested,
-                                                       juce::String("*") + extension);
+                                   .getChildFile("VST3 Latency.xlsx");
+        chooser = std::make_unique<juce::FileChooser>(utf8("Экспорт в Excel"), suggested, "*.xlsx");
         chooser->launchAsync(juce::FileBrowserComponent::saveMode
                                  | juce::FileBrowserComponent::canSelectFiles
                                  | juce::FileBrowserComponent::warnAboutOverwriting,
-                             [this, excel](const juce::FileChooser& dialog)
+                             [this, resultRows = visibleRows, rate = selectedRateIndex](const juce::FileChooser& dialog)
         {
             const auto destination = dialog.getResult();
-            if (destination != juce::File() && !saveResults(destination, visibleRows, excel))
+            if (destination != juce::File() && !saveResults(destination, resultRows, rate))
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                     utf8("Ошибка экспорта"), utf8("Не удалось сохранить результаты."), {}, this);
             chooser.reset();
@@ -697,10 +675,9 @@ private:
                 order = left.vendor.compareNatural(right.vendor);
             else if (sortColumn == 3)
                 order = left.category.compareNatural(right.category);
-            else if (const int rate = latencyIndex(sortColumn); rate >= 0)
+            else if (sortColumn == latencyColumn)
             {
-                const auto index = static_cast<size_t>(rate);
-                const int a = left.samples[index], b = right.samples[index];
+                const int a = left.samples[selectedRateIndex], b = right.samples[selectedRateIndex];
                 if ((a < 0) != (b < 0))
                     return b < 0;
                 order = (a > b) - (a < b);
@@ -718,7 +695,7 @@ private:
         const std::array<juce::String, 3> queries {
             fields[0].getText().trim(), fields[1].getText().trim(), fields[2].getText().trim()
         };
-        filterHeader->resetButton.setEnabled(std::any_of(fields.begin(), fields.end(),
+        resetButton.setEnabled(std::any_of(fields.begin(), fields.end(),
             [](const auto& field) { return field.getText().isNotEmpty(); }));
         visibleRows.clear();
         std::copy_if(rows.begin(), rows.end(), std::back_inserter(visibleRows), [&](const Row& row)
@@ -739,7 +716,6 @@ private:
         if (cacheWriteFailed)
             summary += utf8(" · кэш не сохранён");
         status.setText(summary, juce::dontSendNotification);
-        saveText.setEnabled(!visibleRows.empty());
         saveExcel.setEnabled(!visibleRows.empty());
     }
 
@@ -776,7 +752,7 @@ private:
                          ? std::make_unique<juce::XmlElement>(cache)
                          : juce::parseXML(cacheFile);
         cache.deleteAllChildElements();
-        if (saved == nullptr || !saved->hasTagName("vst3LatencyCache1"))
+        if (saved == nullptr || !saved->hasTagName(cacheTag))
             return;
 
         for (auto* entry : saved->getChildIterator())
@@ -829,7 +805,6 @@ private:
     void beginScan()
     {
         refreshButton.setEnabled(false);
-        saveText.setEnabled(false);
         saveExcel.setEnabled(false);
         status.setText(utf8("Проверка установленных VST3…"), juce::dontSendNotification);
         scanPending = true;
@@ -894,14 +869,15 @@ private:
             recordFailure();
             refresh();
         }
-        deadline = juce::Time::getMillisecondCounterHiRes() + 30000.0;
+        deadline = juce::Time::getMillisecondCounterHiRes() + 60000.0;
     }
 
     juce::TableListBox table;
     juce::Label status, details;
     juce::TextButton refreshButton { utf8("Обновить") };
-    juce::TextButton saveText { utf8("Сохранить TXT") };
-    juce::TextButton saveExcel { utf8("Сохранить Excel") };
+    juce::TextButton resetButton { utf8("Сбросить фильтры") };
+    juce::TextButton saveExcel { utf8("Экспорт в Excel") };
+    size_t selectedRateIndex = 0;
     FilterHeader* filterHeader = nullptr;
     juce::Component suggestionBox;
     std::array<juce::TextButton, maxSuggestions> suggestionButtons;
@@ -911,7 +887,7 @@ private:
     std::vector<Row> rows, visibleRows;
     juce::StringArray paths;
     std::map<juce::String, juce::String> signatures;
-    juce::XmlElement cache { "vst3LatencyCache1" };
+    juce::XmlElement cache { cacheTag };
     const juce::File cacheFile = pluginCacheFile();
     bool cacheWriteFailed = false;
     std::unique_ptr<juce::ChildProcess> worker;
@@ -942,7 +918,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.1.0"; }
+    const juce::String getApplicationVersion() override { return "1.2.0"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -991,10 +967,10 @@ public:
         {
             const juce::File directory(args[1]);
             const std::vector<Row> example {
-                { "Test & XML", "Example", cleanCategory("Fx|Delay"), {}, { 441, 882 } }
+                { "Test & XML", "Example", cleanCategory("Fx|Delay"), {}, { 441, 960, 882, 384 } },
+                { "Missing", "Example", "Delay", {}, { -1, -1, -1, -1 } }
             };
-            const bool saved = saveResults(directory.getChildFile("results.txt"), example, false)
-                               && saveResults(directory.getChildFile("results.xlsx"), example, true);
+            const bool saved = saveResults(directory.getChildFile("results.xlsx"), example, 3);
             setApplicationReturnValue(saved ? 0 : 1);
             quit();
             return;

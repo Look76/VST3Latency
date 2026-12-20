@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, latency-sort-v1.1.0]
+    branches: [main, rate-selector-v1.2.0]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'not a plugin.vst3'), $workerResult)
           Run-App ('--check-export "{0}"' -f $dir)
           @'
-          import struct, sys, zipfile
+          import struct, sys
           from pathlib import Path
           from xml.etree import ElementTree as ET
           exe, directory = map(Path, sys.argv[1:])
@@ -45,19 +45,9 @@ jobs:
           assert binary[pe:pe+4] == b"PE\0\0"
           assert struct.unpack_from("<H", binary, pe+4)[0] == 0x8664
           assert ET.parse(directory / "worker result.xml").getroot().tag == "scan"
-          text = (directory / "results.txt").read_text(encoding="utf-8-sig")
-          assert "Test & XML\tExample\tDelay\t10,000000\t441\t10,000000\t882" in text
-          with zipfile.ZipFile(directory / "results.xlsx") as archive:
-              assert archive.testzip() is None
-              for name in archive.namelist():
-                  ET.fromstring(archive.read(name))
-              sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
-              ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-              rows = sheet.findall(".//m:row", ns)
-              assert [len(row) for row in rows] == [7, 7]
-              assert [v.text for v in rows[1].findall("m:c/m:v", ns)] == ["10.000000", "441", "10.000000", "882"]
-              assert rows[1].find("m:c/m:is/m:t", ns).text == "Test & XML"
           '@ | python - $exe $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/check_excel.py (Join-Path $dir 'results.xlsx')
       - uses: actions/upload-artifact@v6
         with:
           name: VST3Latency-Windows-x64
