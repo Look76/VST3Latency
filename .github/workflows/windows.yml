@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, scan-folders-v1.4.0]
+    branches: [main, shell-scan-v1.4.1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +34,7 @@ jobs:
           Run-App '--check-filter-layout'
           Run-App '--check-scan-progress'
           Run-App '--check-scan-folders'
+          Run-App '--check-scan-recovery'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'not a plugin.vst3'), $workerResult)
           Run-App ('--check-export "{0}"' -f $dir)
           @'

@@ -32,38 +32,159 @@ double latencyMilliseconds(int samples, size_t rate)
 constexpr int blockSize = 512;
 constexpr auto workerFlag = "--scan-bundle";
 
-int scanBundle(const juce::String& path, const juce::File& result)
+bool writeCheckpoint(const juce::File& destination, const juce::XmlElement& xml)
 {
-    juce::VST3PluginFormat format;
-    juce::OwnedArray<juce::PluginDescription> types;
-    format.findAllTypesForFile(types, path);
-    juce::XmlElement output("scan");
-    for (const auto* type : types)
-    {
-        auto* row = output.createNewChildElement("plugin");
-        row->setAttribute("name", type->name);
-        row->setAttribute("vendor", type->manufacturerName);
-        row->setAttribute("category", type->category);
-        for (const auto rate : rates)
-        {
-            juce::String error;
-            auto instance = static_cast<juce::AudioPluginFormat&>(format)
-                                .createInstanceFromDescription(*type, rate, blockSize, error);
-            if (instance == nullptr)
-                continue;
-
-            instance->prepareToPlay(rate, blockSize);
-            row->setAttribute("hz" + juce::String(rate), instance->getLatencySamples());
-            instance->releaseResources();
-        }
-    }
-    return output.writeTo(result) ? 0 : 1;
+    juce::TemporaryFile temporary(destination);
+    return xml.writeTo(temporary.getFile()) && temporary.overwriteTargetFileWithTemporary();
 }
+
+bool hasActiveMeasurement(const juce::XmlElement& xml)
+{
+    const int next = xml.getIntAttribute("next", -1);
+    return xml.hasTagName("scan") && xml.getStringAttribute("phase") == "measuring"
+        && xml.getBoolAttribute("active") && next >= 0
+        && next < xml.getNumChildElements() * static_cast<int>(rates.size());
+}
+
+class BundleScanner final : private juce::Timer
+{
+public:
+    BundleScanner(juce::String modulePath, juce::File destination)
+        : path(std::move(modulePath)), result(std::move(destination))
+    {
+        startTimer(1);
+    }
+
+private:
+    void finish(int exitCode)
+    {
+        stopTimer();
+        auto* app = juce::JUCEApplication::getInstance();
+        app->setApplicationReturnValue(exitCode);
+        app->quit();
+    }
+
+    bool checkpoint()
+    {
+        if (writeCheckpoint(result, *output))
+            return true;
+        finish(1);
+        return false;
+    }
+
+    void markFailure(juce::XmlElement& row, size_t rate, const juce::String& reason)
+    {
+        output->setAttribute("errors", output->getIntAttribute("errors") + 1);
+        row.setAttribute("diagnostic", row.getStringAttribute("diagnostic")
+            + rateLabel(rate) + ": " + reason.substring(0, 250) + "\n");
+    }
+
+    void initialiseBundle()
+    {
+        auto saved = juce::parseXML(result);
+        if (saved != nullptr && hasActiveMeasurement(*saved))
+        {
+            output = std::move(saved);
+            const int task = output->getIntAttribute("next");
+            auto* row = output->getChildElement(task / static_cast<int>(rates.size()));
+            markFailure(*row, static_cast<size_t>(task) % rates.size(),
+                        utf8("Предыдущий замер прервался; частота пропущена."));
+            output->setAttribute("interrupted", output->getIntAttribute("interrupted") + 1);
+            output->setAttribute("next", task + 1);
+            output->setAttribute("active", false);
+            checkpoint();
+            return;
+        }
+
+        output = std::make_unique<juce::XmlElement>("scan");
+        output->setAttribute("phase", "enumerating");
+        if (!checkpoint())
+            return;
+
+        juce::OwnedArray<juce::PluginDescription> types;
+        format.findAllTypesForFile(types, path);
+        for (const auto* type : types)
+        {
+            auto* row = output->createNewChildElement("plugin");
+            row->setAttribute("name", type->name);
+            row->setAttribute("vendor", type->manufacturerName);
+            row->setAttribute("category", type->category);
+            row->addChildElement(type->createXml().release());
+        }
+
+        output->setAttribute("next", 0);
+        output->setAttribute("phase", types.isEmpty() ? "empty" : "measuring");
+        if (checkpoint() && types.isEmpty())
+            finish(0);
+    }
+
+    void timerCallback() override
+    {
+        if (output == nullptr)
+        {
+            initialiseBundle();
+            return;
+        }
+
+        const int task = output->getIntAttribute("next");
+        const int total = output->getNumChildElements() * static_cast<int>(rates.size());
+        if (task >= total)
+        {
+            output->setAttribute("phase", "done");
+            if (checkpoint())
+                finish(0);
+            return;
+        }
+
+        const size_t rate = static_cast<size_t>(task) % rates.size();
+        auto* row = output->getChildElement(task / static_cast<int>(rates.size()));
+        output->setAttribute("active", true);
+        if (!checkpoint())
+            return;
+
+        juce::PluginDescription type;
+        juce::String error;
+        try
+        {
+            if (const auto* descriptor = row->getFirstChildElement(); descriptor != nullptr && type.loadFromXml(*descriptor))
+            {
+                auto instance = static_cast<juce::AudioPluginFormat&>(format)
+                                    .createInstanceFromDescription(type, rates[rate], blockSize, error);
+                if (instance != nullptr)
+                {
+                    instance->prepareToPlay(rates[rate], blockSize);
+                    row->setAttribute("hz" + juce::String(rates[rate]), instance->getLatencySamples());
+                    instance->releaseResources();
+                }
+                else if (error.isEmpty())
+                    error = utf8("Не удалось создать экземпляр.");
+            }
+            else
+                error = utf8("Не удалось прочитать описание плагина.");
+        }
+        catch (...)
+        {
+            error = utf8("Исключение при замере.");
+        }
+        if (error.isNotEmpty())
+            markFailure(*row, rate, error);
+
+        output->setAttribute("next", task + 1);
+        output->setAttribute("active", false);
+        checkpoint();
+    }
+
+    juce::String path;
+    juce::File result;
+    juce::VST3PluginFormat format;
+    std::unique_ptr<juce::XmlElement> output;
+};
 
 struct Row
 {
     juce::String name, vendor, category, path;
     std::array<int, rates.size()> samples {};
+    juce::String diagnostic;
 };
 
 juce::String cleanCategory(juce::String category)
@@ -605,7 +726,7 @@ class Results final : public juce::Component,
 {
 public:
     explicit Results(bool startScan = true, bool useProgressDesktop = true)
-        : showProgressOnDesktop(useProgressDesktop)
+        : showProgressOnDesktop(useProgressDesktop), enableScanLog(startScan)
     {
         setColour(juce::ResizableWindow::backgroundColourId, juce::Colour(0xff171b22));
         table.setModel(this);
@@ -881,8 +1002,6 @@ public:
         {
             if (worker->isRunning())
                 worker->kill();
-            else
-                recordResult();
         }
         result.deleteFile();
         table.setModel(nullptr);
@@ -1056,8 +1175,11 @@ private:
 
     juce::String getCellTooltip(int row, int) override
     {
-        return juce::isPositiveAndBelow(row, getNumRows())
-                   ? visibleRows[static_cast<size_t>(row)].path : juce::String();
+        if (!juce::isPositiveAndBelow(row, getNumRows()))
+            return {};
+        const auto& item = visibleRows[static_cast<size_t>(row)];
+        return item.diagnostic.isEmpty() ? item.path
+                                         : item.path + "\n" + item.diagnostic.trimEnd();
     }
 
     void sortOrderChanged(int column, bool ascending) override
@@ -1156,6 +1278,7 @@ private:
             row.vendor = plugin->getStringAttribute("vendor");
             row.category = cleanCategory(plugin->getStringAttribute("category"));
             row.path = path;
+            row.diagnostic = plugin->getStringAttribute("diagnostic");
             for (size_t i = 0; i < rates.size(); ++i)
                 row.samples[i] = plugin->getIntAttribute("hz" + juce::String(rates[i]), -1);
             rows.push_back(std::move(row));
@@ -1198,36 +1321,131 @@ private:
         writeCache();
     }
 
-    void recordResult()
+    void logScanIssue(const juce::String& path, const juce::String& issue)
     {
-        auto xml = worker->getExitCode() == 0 ? juce::parseXML(result) : nullptr;
+        if (scanLogFile.getParentDirectory().createDirectory().failed())
+            return;
+        if (scanLogFile.getSize() > 512 * 1024)
+            scanLogFile.replaceWithText({});
+        scanLogFile.appendText(juce::Time::getCurrentTime().toISO8601(true)
+                               + " | " + path + " | " + issue.replaceCharacters("\r\n", "  ") + "\n");
+    }
+
+    void recordFailure(const juce::String& path, const juce::String& symptom)
+    {
+        Row row;
+        row.path = path;
+        row.name = juce::File(path).getFileNameWithoutExtension();
+        row.vendor = symptom;
+        row.diagnostic = symptom;
+        row.samples.fill(-1);
+        rows.push_back(std::move(row));
+        if (enableScanLog)
+            logScanIssue(path, symptom);
+    }
+
+    bool isWaveShell() const
+    {
+        return next > 0 && next <= paths.size()
+            && juce::File(paths[next - 1]).getFileName().startsWithIgnoreCase("waveshell");
+    }
+
+    bool launchWorker(const juce::String& path)
+    {
+        worker = std::make_unique<juce::ChildProcess>();
+        const juce::StringArray command {
+            juce::File::getSpecialLocation(juce::File::currentExecutableFile).getFullPathName(),
+            workerFlag, path, result.getFullPathName()
+        };
+        if (!worker->start(command, 0))
+        {
+            worker.reset();
+            return false;
+        }
+        checkpointTime = result.getLastModificationTime();
+        deadline = juce::Time::getMillisecondCounterHiRes() + (isWaveShell() ? 180000.0 : 60000.0);
+        return true;
+    }
+
+    void updateWorkerDeadline()
+    {
+        const auto latest = result.getLastModificationTime();
+        if (latest == checkpointTime)
+            return;
+        checkpointTime = latest;
+        const auto xml = juce::parseXML(result);
+        const bool enumerating = xml != nullptr && xml->getStringAttribute("phase") == "enumerating";
+        deadline = juce::Time::getMillisecondCounterHiRes() + (enumerating && isWaveShell() ? 180000.0 : 60000.0);
+    }
+
+    bool collectWorker(bool timedOut, bool exited)
+    {
+        auto xml = juce::parseXML(result);
         const auto path = paths[next - 1];
+        const auto phase = xml != nullptr ? xml->getStringAttribute("phase") : juce::String{};
+        const auto exitCode = worker->getExitCode();
+        worker.reset();
+        const bool done = !timedOut && exitCode == 0 && phase == "done";
+        const bool stalled = timedOut || exitCode != 0;
+
+        if (stalled && exited && xml != nullptr && hasActiveMeasurement(*xml) && recoveryAttempts < 6)
+        {
+            const int task = xml->getIntAttribute("next");
+            const auto* row = xml->getChildElement(task / static_cast<int>(rates.size()));
+            const auto rate = static_cast<size_t>(task) % rates.size();
+            if (enableScanLog)
+                logScanIssue(path, (timedOut ? utf8("Тайм-аут замера: ") : utf8("Сбой замера: "))
+                    + row->getStringAttribute("name") + ", " + rateLabel(rate));
+            ++recoveryAttempts;
+            if (launchWorker(path))
+                return true;
+        }
+
         if (xml != nullptr && xml->hasTagName("scan") && xml->getNumChildElements() > 0)
         {
+            const auto interruption = timedOut ? utf8("Часть замеров не завершилась: тайм-аут.")
+                                               : utf8("Часть замеров не завершилась: сбой процесса.");
+            if (!done)
+                for (auto* row : xml->getChildIterator())
+                    row->setAttribute("diagnostic", row->getStringAttribute("diagnostic") + interruption);
             appendRows(*xml, path);
-            const auto signature = signatures.at(path);
-            if (bundleSignature(juce::File(path)) == signature)
+
+            const auto signaturesIt = signatures.find(path);
+            bool measured = false;
+            for (auto* row : xml->getChildIterator())
             {
+                for (const auto rate : rates)
+                    measured = measured || row->hasAttribute("hz" + juce::String(rate));
+                const auto diagnostic = row->getStringAttribute("diagnostic").trim();
+                if (enableScanLog && diagnostic.isNotEmpty())
+                    logScanIssue(path, row->getStringAttribute("name") + ": " + diagnostic);
+            }
+            if (done && measured && xml->getIntAttribute("interrupted") == 0 && signaturesIt != signatures.end()
+                && bundleSignature(juce::File(path)) == signaturesIt->second)
+            {
+                for (auto* row : xml->getChildIterator())
+                    row->deleteAllChildElements();
                 xml->setAttribute("path", path);
-                xml->setAttribute("signature", signature);
+                xml->setAttribute("signature", signaturesIt->second);
                 cache.addChildElement(xml.release());
                 writeCache();
             }
         }
         else
-            recordFailure();
+        {
+            auto reason = utf8("Сбой загрузки VST3 (код ") + juce::String(static_cast<juce::int64>(exitCode)) + ")";
+            if (timedOut)
+                reason = utf8("Тайм-аут перечисления VST3");
+            else if (phase == "empty" && exitCode == 0)
+                reason = isWaveShell() ? utf8("WaveShell не вернул плагины") : utf8("Пакет не вернул плагины VST3");
+            else if (phase == "enumerating")
+                reason = utf8("Сбой перечисления VST3 (код ") + juce::String(static_cast<juce::int64>(exitCode)) + ")";
+            recordFailure(path, reason);
+        }
+
         result.deleteFile();
         refresh();
-    }
-
-    void recordFailure()
-    {
-        Row row;
-        row.path = paths[next - 1];
-        row.name = juce::File(row.path).getFileNameWithoutExtension();
-        row.vendor = utf8("Ошибка загрузки");
-        row.samples.fill(-1);
-        rows.push_back(std::move(row));
+        return false;
     }
 
     void openScanFolders()
@@ -1346,18 +1564,19 @@ private:
         }
         if (worker != nullptr)
         {
-            if (worker->isRunning())
+            bool timedOut = false;
+            bool exited = !worker->isRunning();
+            if (!exited)
             {
+                updateWorkerDeadline();
                 if (juce::Time::getMillisecondCounterHiRes() < deadline)
                     return;
+                timedOut = true;
                 worker->kill();
-                recordFailure();
-                result.deleteFile();
-                refresh();
+                exited = worker->waitForProcessToFinish(200);
             }
-            else
-                recordResult();
-            worker.reset();
+            if (collectWorker(timedOut, exited))
+                return;
         }
         if (next >= paths.size())
         {
@@ -1371,19 +1590,13 @@ private:
                            + juce::String(paths.size()) + utf8(" · ") + juce::File(path).getFileName(),
                        juce::dontSendNotification);
         result = juce::File::createTempFile(".xml");
-        worker = std::make_unique<juce::ChildProcess>();
-        const juce::StringArray command {
-            juce::File::getSpecialLocation(juce::File::currentExecutableFile).getFullPathName(),
-            workerFlag, path, result.getFullPathName()
-        };
-        if (!worker->start(command, 0))
+        recoveryAttempts = 0;
+        if (!launchWorker(path))
         {
-            worker.reset();
             result.deleteFile();
-            recordFailure();
+            recordFailure(path, utf8("Не удалось запустить процесс сканирования"));
             refresh();
         }
-        deadline = juce::Time::getMillisecondCounterHiRes() + 60000.0;
         refreshProgressWindow();
     }
 
@@ -1407,14 +1620,16 @@ private:
     juce::XmlElement cache { cacheTag };
     const juce::File cacheFile = pluginCacheFile();
     const juce::File folderSettingsFile = cacheFile.getSiblingFile("scan-folders.xml");
+    const juce::File scanLogFile = cacheFile.getSiblingFile("scan-log.txt");
     ScanFolders scanFolders;
     bool cacheWriteFailed = false;
     std::unique_ptr<juce::ChildProcess> worker;
     juce::File result;
     double deadline = 0;
-    int next = 0, sortColumn = 1;
+    juce::Time checkpointTime;
+    int next = 0, sortColumn = 1, recoveryAttempts = 0;
     bool sortAscending = true, scanPending = false;
-    const bool showProgressOnDesktop;
+    const bool showProgressOnDesktop, enableScanLog;
     bool autoShowProgress = false, rescanAfterCurrent = false;
     double autoShowAt = 0.0;
     std::unique_ptr<ScanProgressWindow> scanProgress;
@@ -1473,11 +1688,51 @@ bool checkScanFolders()
         && discoverPlugins({}).paths.isEmpty();
 }
 
+bool checkScanRecovery()
+{
+    struct Scratch
+    {
+        juce::File result = juce::File::createTempFile(".xml");
+        ~Scratch() { result.deleteFile(); }
+    } scratch;
+    juce::XmlElement interrupted("scan");
+    interrupted.setAttribute("phase", "measuring");
+    interrupted.setAttribute("next", 3);
+    interrupted.setAttribute("active", true);
+    auto* row = interrupted.createNewChildElement("plugin");
+    row->setAttribute("name", "Test shell member");
+    row->setAttribute("hz44100", 441);
+    row->setAttribute("hz48000", 480);
+    row->setAttribute("hz88200", 882);
+    if (!writeCheckpoint(scratch.result, interrupted))
+        return false;
+
+    const auto exe = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+    juce::ChildProcess child;
+    if (!child.start(juce::StringArray { exe.getFullPathName(), workerFlag,
+                                        scratch.result.withFileExtension(".vst3").getFullPathName(),
+                                        scratch.result.getFullPathName() }, 0))
+        return false;
+    if (!child.waitForProcessToFinish(15000))
+    {
+        child.kill();
+        return false;
+    }
+    const auto recovered = juce::parseXML(scratch.result);
+    if (child.getExitCode() != 0 || recovered == nullptr || recovered->getStringAttribute("phase") != "done"
+        || recovered->getIntAttribute("interrupted") != 1 || recovered->getIntAttribute("next") != 4)
+        return false;
+    const auto* plugin = recovered->getChildElement(0);
+    return plugin != nullptr && plugin->getIntAttribute("hz44100") == 441
+        && plugin->getIntAttribute("hz48000") == 480 && plugin->getIntAttribute("hz88200") == 882
+        && !plugin->hasAttribute("hz96000") && plugin->getStringAttribute("diagnostic").isNotEmpty();
+}
+
 class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.4.0"; }
+    const juce::String getApplicationVersion() override { return "1.4.1"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -1486,7 +1741,12 @@ public:
         const auto args = getCommandLineParameterArray();
         if (args.size() == 3 && args[0] == workerFlag)
         {
-            setApplicationReturnValue(scanBundle(args[1], juce::File(args[2])));
+            bundleScanner = std::make_unique<BundleScanner>(args[1], juce::File(args[2]));
+            return;
+        }
+        if (args.size() == 1 && args[0] == "--check-scan-recovery")
+        {
+            setApplicationReturnValue(checkScanRecovery() ? 0 : 1);
             quit();
             return;
         }
@@ -1549,9 +1809,14 @@ public:
         window = std::make_unique<Window>();
     }
 
-    void shutdown() override { window.reset(); }
+    void shutdown() override
+    {
+        bundleScanner.reset();
+        window.reset();
+    }
 
 private:
+    std::unique_ptr<BundleScanner> bundleScanner;
     std::unique_ptr<Window> window;
 };
 }
