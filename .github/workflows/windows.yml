@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, shell-scan-v1.4.1]
+    branches: [main, vst3-enumeration-v1.4.2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Build x64 app
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVST3LATENCY_TEST_MODULE=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel 3
       - name: Verify executable, filters, scan worker and export
@@ -36,6 +36,12 @@ jobs:
           Run-App '--check-scan-folders'
           Run-App '--check-scan-recovery'
           Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'not a plugin.vst3'), $workerResult)
+          $fixture = (Resolve-Path 'build/VST3MetadataFixture_artefacts/Release/VST3/Latency Metadata Fixture.vst3').Path
+          Get-ChildItem -LiteralPath $fixture -Filter moduleinfo.json -Recurse | Remove-Item -Force
+          $fixtureResult = Join-Path $dir 'fixture result.xml'
+          Run-App ('--scan-bundle "{0}" "{1}"' -f $fixture, $fixtureResult)
+          $araResult = Join-Path $dir 'ara result.xml'
+          Run-App ('--scan-bundle "{0}" "{1}"' -f (Join-Path $dir 'RX 11 Spectral Editor.vst3'), $araResult)
           Run-App ('--check-export "{0}"' -f $dir)
           @'
           import struct, sys
@@ -47,7 +53,14 @@ jobs:
           pe = struct.unpack_from("<I", binary, 0x3c)[0]
           assert binary[pe:pe+4] == b"PE\0\0"
           assert struct.unpack_from("<H", binary, pe+4)[0] == 0x8664
-          assert ET.parse(directory / "worker result.xml").getroot().tag == "scan"
+          missing = ET.parse(directory / "worker result.xml").getroot()
+          assert missing.tag == "scan" and missing.attrib["phase"] == "empty"
+          fixture = ET.parse(directory / "fixture result.xml").getroot()
+          assert fixture.attrib["phase"] == "done" and fixture.attrib["enumerationStage"] == "readEffectMetadata"
+          assert len(fixture) == 1 and fixture[0].attrib["name"] == "Latency Metadata Fixture"
+          assert all(fixture[0].attrib["hz" + str(rate)] == "96" for rate in [44100, 48000, 88200, 96000])
+          ara = ET.parse(directory / "ara result.xml").getroot()
+          assert ara.attrib["phase"] == "ara-only" and ara[0].attrib["category"] == "ARA"
           '@ | python - $exe $dir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/check_excel.py (Join-Path $dir 'results.xlsx')

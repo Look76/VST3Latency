@@ -10,6 +10,17 @@
 #include <utility>
 #include <vector>
 
+namespace latencyScanTrace
+{
+    thread_local std::function<void(const char*, int)> callback;
+
+    void stage(const char* operation, int index)
+    {
+        if (callback)
+            callback(operation, index);
+    }
+}
+
 namespace {
 juce::String utf8(const char* value) { return juce::String::fromUTF8(value); }
 
@@ -44,6 +55,12 @@ bool writeCheckpoint(const juce::File& destination, const juce::XmlElement& xml)
 {
     juce::TemporaryFile temporary(destination);
     return xml.writeTo(temporary.getFile()) && temporary.overwriteTargetFileWithTemporary();
+}
+
+bool isKnownAaraOnly(const juce::String& path)
+{
+    // This RX component is published as the Spectral Editor ARA extension.
+    return juce::File(path).getFileNameWithoutExtension().equalsIgnoreCase("RX 11 Spectral Editor");
 }
 
 bool hasActiveMeasurement(const juce::XmlElement& xml)
@@ -106,11 +123,33 @@ private:
 
         output = std::make_unique<juce::XmlElement>("scan");
         output->setAttribute("phase", "enumerating");
+        if (isKnownAaraOnly(path))
+        {
+            auto* row = output->createNewChildElement("plugin");
+            row->setAttribute("name", juce::File(path).getFileNameWithoutExtension());
+            row->setAttribute("vendor", "iZotope");
+            row->setAttribute("category", "ARA");
+            row->setAttribute("diagnostic", utf8("Требуется ARA-хост. Задержка здесь не замеряется."));
+            output->setAttribute("phase", "ara-only");
+            if (checkpoint())
+                finish(0);
+            return;
+        }
         if (!checkpoint())
             return;
 
         juce::OwnedArray<juce::PluginDescription> types;
-        format.findAllTypesForFile(types, path);
+        struct ClearTrace { ~ClearTrace() { latencyScanTrace::callback = {}; } };
+        {
+            const ClearTrace clearTrace;
+            latencyScanTrace::callback = [this](const char* operation, int index)
+            {
+                output->setAttribute("enumerationStage", operation);
+                output->setAttribute("enumerationIndex", index);
+                writeCheckpoint(result, *output);
+            };
+            format.findAllTypesForFile(types, path);
+        }
         for (const auto* type : types)
         {
             auto* row = output->createNewChildElement("plugin");
@@ -1410,6 +1449,14 @@ private:
         const bool done = !timedOut && exitCode == 0 && phase == "done";
         const bool stalled = timedOut || exitCode != 0;
 
+        if (!stalled && phase == "ara-only")
+        {
+            appendRows(*xml, path);
+            result.deleteFile();
+            refresh();
+            return false;
+        }
+
         if (stalled && exited && xml != nullptr && hasActiveMeasurement(*xml) && recoveryAttempts < 6)
         {
             const int task = xml->getIntAttribute("next");
@@ -1462,6 +1509,17 @@ private:
                 reason = isWaveShell() ? utf8("WaveShell не вернул плагины") : utf8("Пакет не вернул плагины VST3");
             else if (phase == "enumerating")
                 reason = utf8("Сбой перечисления VST3 (код ") + juce::String(static_cast<juce::int64>(exitCode)) + ")";
+            if (xml != nullptr)
+            {
+                const auto stage = xml->getStringAttribute("enumerationStage");
+                const int index = xml->getIntAttribute("enumerationIndex", -1);
+                if (stage.isNotEmpty())
+                {
+                    reason += utf8(" · этап ") + stage;
+                    if (index >= 0)
+                        reason += " #" + juce::String(index + 1);
+                }
+            }
             recordFailure(path, reason);
         }
 
@@ -1754,7 +1812,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.4.1"; }
+    const juce::String getApplicationVersion() override { return "1.4.2"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 
