@@ -1,6 +1,10 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#if JUCE_MAC && (defined(__aarch64__) || defined(__arm64__))
+ #include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
   #define NOMINMAX 1
@@ -91,6 +95,54 @@ bool isKnownAaraOnly(const juce::String& path)
     return juce::File(path).getFileNameWithoutExtension().equalsIgnoreCase("RX 11 Spectral Editor");
 }
 
+bool isKnownCr8iveStartupCrash(const juce::File& bundle)
+{
+   #if JUCE_MAC && (defined(__aarch64__) || defined(__arm64__))
+    if (!bundle.getFileNameWithoutExtension().containsIgnoreCase("The Compressor Code"))
+        return false;
+    const auto plist = bundle.getChildFile("Contents").getChildFile("Info.plist");
+    if (!plist.existsAsFile() || plist.getSize() > 262144)
+        return false;
+
+    juce::MemoryBlock bytes;
+    if (!plist.loadFileAsData(bytes) || bytes.getSize() == 0 || bytes.getSize() > 262144)
+        return false;
+
+    const auto data = CFDataCreate(kCFAllocatorDefault,
+        static_cast<const UInt8*>(bytes.getData()), static_cast<CFIndex>(bytes.getSize()));
+    if (data == nullptr)
+        return false;
+    const auto propertyList = CFPropertyListCreateWithData(kCFAllocatorDefault, data,
+        kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(data);
+    if (propertyList == nullptr)
+        return false;
+
+    bool affected = false;
+    if (CFGetTypeID(propertyList) == CFDictionaryGetTypeID())
+    {
+        const auto info = static_cast<CFDictionaryRef>(propertyList);
+        const auto matches = [&](CFStringRef key, CFStringRef expected)
+        {
+            const auto value = CFDictionaryGetValue(info, key);
+            return value != nullptr && CFGetTypeID(value) == CFStringGetTypeID()
+                && CFStringCompare(static_cast<CFStringRef>(value), expected, kCFCompareCaseInsensitive)
+                   == kCFCompareEqualTo;
+        };
+        affected = matches(CFSTR("CFBundleIdentifier"), CFSTR("com.Cr8iveAudio.TheCompressorCode"))
+            && matches(CFSTR("CFBundleShortVersionString"), CFSTR("1.0.0"));
+        if (!affected && CFDictionaryGetValue(info, CFSTR("CFBundleShortVersionString")) == nullptr)
+            affected = matches(CFSTR("CFBundleIdentifier"), CFSTR("com.Cr8iveAudio.TheCompressorCode"))
+                && matches(CFSTR("CFBundleVersion"), CFSTR("1.0.0"));
+    }
+    CFRelease(propertyList);
+    return affected;
+   #else
+    juce::ignoreUnused(bundle);
+    return false;
+   #endif
+}
+
 bool hasActiveMeasurement(const juce::XmlElement& xml)
 {
     const int next = xml.getIntAttribute("next", -1);
@@ -179,6 +231,17 @@ private:
         output->setAttribute("ratePlan", ratePlan);
         output->setAttribute("sourcePath", path);
         output->setAttribute("phase", "enumerating");
+        if (isKnownCr8iveStartupCrash(module))
+        {
+            auto* row = output->createNewChildElement("plugin");
+            row->setAttribute("name", "The Compressor Code");
+            row->setAttribute("vendor", "Cr8ive Audio");
+            row->setAttribute("diagnostic", utf8("Задержка не замерена: версия 1.0.0 аварийно завершает сканер на Apple Silicon."));
+            output->setAttribute("phase", "compatibility-skip");
+            if (checkpoint())
+                finish(0);
+            return;
+        }
         if (isKnownAaraOnly(path))
         {
             auto* row = output->createNewChildElement("plugin");
@@ -407,6 +470,8 @@ juce::String bundleSignature(const juce::File& bundle)
         // Installing or removing a Waves bundle must invalidate a cached WaveShell even if its binary did not change.
         metadata.add("waves-installed-v1|" + inventory.fingerprint);
     }
+    if (isKnownCr8iveStartupCrash(bundle))
+        metadata.add("cr8ive-arm64-compatibility-v1");
     metadata.sort(false);
     return juce::String::toHexString(metadata.joinIntoString("\n").hashCode64());
 }
@@ -1665,8 +1730,11 @@ private:
             logScanIssue(path, note);
         }
 
-        if (!stalled && phase == "ara-only")
+        if (!stalled && (phase == "ara-only" || phase == "compatibility-skip"))
         {
+            if (enableScanLog && phase == "compatibility-skip")
+                if (const auto* row = xml->getFirstChildElement())
+                    logScanIssue(path, row->getStringAttribute("diagnostic"));
             appendRows(*xml, path);
             result.deleteFile();
             refresh();
@@ -2118,7 +2186,7 @@ class App final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "VST3 Latency"; }
-    const juce::String getApplicationVersion() override { return "1.4.4"; }
+    const juce::String getApplicationVersion() override { return "1.4.5"; }
 
     bool moreThanOneInstanceAllowed() override { return true; }
 

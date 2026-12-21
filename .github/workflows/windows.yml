@@ -1,7 +1,7 @@
 name: Build Windows app
 on:
   push:
-    branches: [main, waves-installed-v1.4.4]
+    branches: [main, mac-compat-v1.4.5]
   workflow_dispatch:
 permissions:
   contents: read
